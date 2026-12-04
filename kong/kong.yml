@@ -1,0 +1,25 @@
+# Kong, DB-less: the HTTP front door of Orbit (admin, API, MCP). MQTT goes straight to Mosquitto.
+_format_version: "3.0"
+
+services:
+  # PocketBase: admin (/_/), REST (/api/), passkey routes. /goauth/* is for the broker only.
+  - name: orbit
+    url: http://orbit:8090
+    routes:
+      - name: orbit
+        paths: [/]
+        protocols: [http, https]
+      - name: goauth-blocked
+        paths: [/goauth]
+        protocols: [http, https]
+        plugins:
+          - name: request-termination
+            config:
+              status_code: 404
+              message: not found
+    plugins:
+      - name: rate-limiting
+        config:
+          minute: 600
+          policy: local
+          limit_by: ip

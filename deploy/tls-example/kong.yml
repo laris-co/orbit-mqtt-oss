@@ -1,0 +1,35 @@
+# Test deploy front door on 443: the UI and API, plus /mqtt for WSS clients that can only use 443.
+# (In the main stack MQTT never goes through kong; here 443 is shared with the UI, so /mqtt rides along.)
+_format_version: "3.0"
+
+services:
+  - name: mqtt-ws
+    url: http://broker:8083
+    read_timeout: 900000    # idle WebSocket: longer than max_keepalive 600 s
+    write_timeout: 900000
+    routes:
+      - name: mqtt-ws
+        paths: [/mqtt]
+        strip_path: true
+        protocols: [http, https]
+
+  - name: orbit
+    url: http://orbit:8090
+    routes:
+      - name: orbit
+        paths: [/]
+        protocols: [http, https]
+      - name: goauth-blocked
+        paths: [/goauth]
+        protocols: [http, https]
+        plugins:
+          - name: request-termination
+            config:
+              status_code: 404
+              message: not found
+    plugins:
+      - name: rate-limiting
+        config:
+          minute: 600
+          policy: local
+          limit_by: ip

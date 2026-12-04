@@ -1,0 +1,226 @@
+// Package mcpserver exposes Orbit's admin as MCP tools, for agents.
+//
+// Two transports, same tools:
+//   - HTTP  POST /mcp  (streamable HTTP, stateless: no session, every POST stands alone, plain JSON
+//     answers), only when ORBIT_MCP_TOKEN is set; every request must carry "Authorization: Bearer <token>".
+//   - stdio  `orbit mcp`, for an agent on the same machine as pb_data.
+//
+// Every tool goes through the same store functions as the CLI. No tool ever returns a password hash;
+// device_add returns the new password once, as the CLI does.
+package mcpserver
+
+import (
+	"context"
+	"crypto/subtle"
+	"fmt"
+	"net/http"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/pocketbase/pocketbase/core"
+
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/acl"
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/admin"
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/stats"
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/store"
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/web3"
+)
+
+// Version is reported to MCP clients.
+var Version = "dev"
+
+type empty struct{}
+
+type seenIn struct {
+	Filter string `json:"filter,omitempty" jsonschema:"substring to match; empty = all"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"at most this many, newest first (default 100)"`
+}
+
+type clientsOut struct {
+	Clients []stats.Client `json:"clients"`
+	Total   int            `json:"total"`
+}
+
+type topicsOut struct {
+	Watching bool          `json:"watching"`
+	Topics   []stats.Topic `json:"topics"`
+	Total    int           `json:"total"`
+	Messages int64         `json:"messages_seen"`
+}
+
+func limitOf(n int) int {
+	if n <= 0 || n > 1000 {
+		return 100
+	}
+	return n
+}
+
+type listOut struct {
+	Entries []store.Entry `json:"entries"`
+}
+
+type deviceAddIn struct {
+	Username  string `json:"username" jsonschema:"device login name; no / + # and not *"`
+	Note      string `json:"note,omitempty" jsonschema:"who owns it, what it is"`
+	Superuser bool   `json:"superuser,omitempty" jsonschema:"may use every topic; rarely needed"`
+}
+
+type deviceAddOut struct {
+	Username string `json:"username"`
+	Password string `json:"password" jsonschema:"shown once; Orbit keeps only a hash"`
+}
+
+type nameIn struct {
+	Name string `json:"name" jsonschema:"device username or wallet address"`
+}
+
+type walletAddIn struct {
+	Address string `json:"address" jsonschema:"0x + 40 hex"`
+	Note    string `json:"note,omitempty"`
+}
+
+type ruleAddIn struct {
+	Who     string `json:"who" jsonschema:"device username, wallet address, or * for everyone"`
+	Pattern string `json:"pattern" jsonschema:"MQTT filter with + and #; %u = username, %c = client id"`
+	Access  string `json:"access" jsonschema:"read, write, readwrite or deny (deny wins)"`
+}
+
+type idIn struct {
+	ID string `json:"id" jsonschema:"rule id, from orbit_list"`
+}
+
+type checkIn = admin.CheckIn
+type checkOut = admin.CheckOut
+
+type enableIn struct {
+	Name    string `json:"name" jsonschema:"device username or wallet address"`
+	Enabled bool   `json:"enabled" jsonschema:"false = refuse its logins (rules are kept), true = allow again"`
+}
+
+type okOut struct {
+	OK bool `json:"ok"`
+}
+
+// New builds the MCP server over an Orbit app. hub is nil when there is no running server to ask
+// (stdio `orbit mcp` is its own process), and then orbit_stats says so.
+func New(app core.App, hub *stats.Hub) *mcp.Server {
+	s := mcp.NewServer(&mcp.Implementation{Name: "orbit", Version: Version}, nil)
+
+	mcp.AddTool(s, &mcp.Tool{Name: "orbit_list", Description: "List devices, wallets and their topic rules."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, listOut, error) {
+			e, err := store.List(app)
+			return nil, listOut{Entries: e}, err
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "device_add",
+		Description: "Create a password device, or give an existing one a new password. Returns the password once."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in deviceAddIn) (*mcp.CallToolResult, deviceAddOut, error) {
+			pw := store.NewPassword()
+			if err := store.SetDevice(app, in.Username, pw, in.Note, in.Superuser); err != nil {
+				return nil, deviceAddOut{}, err
+			}
+			return nil, deviceAddOut{Username: in.Username, Password: pw}, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "device_remove", Description: "Remove a password device and its rules."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in nameIn) (*mcp.CallToolResult, okOut, error) {
+			return nil, okOut{true}, store.Remove(app, store.Devices, in.Name)
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "user_enable",
+		Description: "Turn a device or wallet on or off. Off = its logins are refused within 60 s; its rules stay."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in enableIn) (*mcp.CallToolResult, okOut, error) {
+			col := store.Devices
+			if web3.IsAddress(in.Name) {
+				col = store.Wallets
+			}
+			return nil, okOut{true}, store.SetDisabled(app, col, in.Name, !in.Enabled)
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "orbit_stats",
+		Description: "Broker traffic (clients, messages, bytes, load from Mosquitto $SYS), login and ACL counts, and usernames locked by the rate limit right now."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, stats.Snapshot, error) {
+			if hub == nil {
+				return nil, stats.Snapshot{}, fmt.Errorf("stats live in the running server: use MCP over HTTP (/mcp)")
+			}
+			return nil, hub.Snapshot(), nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "wallet_add", Description: "Whitelist a wallet for web3 login."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in walletAddIn) (*mcp.CallToolResult, okOut, error) {
+			if !web3.IsAddress(in.Address) {
+				return nil, okOut{}, fmt.Errorf("not a wallet address: %s", in.Address)
+			}
+			return nil, okOut{true}, store.SetWallet(app, in.Address, in.Note)
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "wallet_remove", Description: "Remove a wallet from the whitelist, with its rules."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in nameIn) (*mcp.CallToolResult, okOut, error) {
+			return nil, okOut{true}, store.Remove(app, store.Wallets, in.Name)
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "rule_add", Description: "Add a topic rule. deny wins over every allow."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in ruleAddIn) (*mcp.CallToolResult, okOut, error) {
+			return nil, okOut{true}, store.AddRule(app, in.Who, in.Pattern, acl.Access(in.Access))
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "rule_remove", Description: "Remove a topic rule by id."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in idIn) (*mcp.CallToolResult, okOut, error) {
+			return nil, okOut{true}, store.Remove(app, store.Rules, in.ID)
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "acl_check",
+		Description: "Dry run of what the broker decides: with a password, is the login good; and may this username + client id use this topic. Changes nothing, counts no failure."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in checkIn) (*mcp.CallToolResult, checkOut, error) {
+			out, err := admin.Check(app, hub, in)
+			return nil, out, err
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "orbit_clients",
+		Description: "MQTT client ids seen since orbit started, newest first: username, last login answer (ok/wrong/locked), login and denied counts, last topic checked and its answer. Seen through auth, not a live connection list."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in seenIn) (*mcp.CallToolResult, clientsOut, error) {
+			if hub == nil {
+				return nil, clientsOut{}, fmt.Errorf("clients live in the running server: use MCP over HTTP (/mcp)")
+			}
+			c, total := hub.Clients(in.Filter, limitOf(in.Limit))
+			if c == nil {
+				c = []stats.Client{}
+			}
+			return nil, clientsOut{c, total}, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "orbit_topics",
+		Description: "Topics seen on the broker since orbit started, newest first, with the last payload (cut at 256 bytes), size, QoS, retained and message count."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in seenIn) (*mcp.CallToolResult, topicsOut, error) {
+			if hub == nil {
+				return nil, topicsOut{}, fmt.Errorf("topics live in the running server: use MCP over HTTP (/mcp)")
+			}
+			t, total, seen := hub.Topics(in.Filter, limitOf(in.Limit))
+			if t == nil {
+				t = []stats.Topic{}
+			}
+			return nil, topicsOut{hub.WatchTopics, t, total, seen}, nil
+		})
+
+	return s
+}
+
+// HTTPHandler serves the tools over streamable HTTP behind a bearer token.
+func HTTPHandler(app core.App, hub *stats.Hub, token string) http.Handler {
+	server := New(app, hub)
+	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
+		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	want := []byte("Bearer " + token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got := []byte(r.Header.Get("Authorization"))
+		if subtle.ConstantTimeCompare(got, want) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+// RunStdio serves the tools on stdin/stdout until the client goes away.
+func RunStdio(ctx context.Context, app core.App) error {
+	return New(app, nil).Run(ctx, &mcp.StdioTransport{})
+}

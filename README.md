@@ -1,0 +1,188 @@
+# Orbit MQTT
+
+An MQTT broker where every device gets its own login and only its own topics. Mosquitto moves the
+messages; [mosquitto-go-auth](https://github.com/iegomez/mosquitto-go-auth) asks **orbit**, a small Go
+service built on [PocketBase](https://pocketbase.io), whether a login is good and whether it may use a
+topic. Adding a customer is one command, not a password file edit and a broker restart.
+
+```
+  device ── MQTT       :1884 ─────────────────────► broker :1883 ─┐
+  device ── WebSocket  :8085 ─────────────────────► broker :8083 ─┤ go-auth asks orbit /goauth/*
+  people ── HTTP       :8084 /_/ /api ──► kong ───► orbit  :8090 ◄┘ (kong refuses /goauth from outside)
+  agents ── MCP        :8084 /mcp ──────► kong ───► orbit  :8090    (Bearer token)
+```
+
+MQTT goes straight to Mosquitto, over TCP and WebSocket: Mosquitto does both itself, and a TCP relay in
+front of it adds a hop and a second idle timeout. Kong is the gateway for HTTP only. orbit publishes no
+port.
+
+## Quick start
+
+```
+cp .env.example .env
+docker compose up -d            # pulls the images from ghcr.io; --build builds them here
+docker compose exec orbit orbit device add sensor1 "first device"
+docker compose exec orbit orbit rule add sensor1 'acme/%u/#' readwrite
+docker compose exec orbit orbit list
+```
+
+`device add` prints a random 24-character password once. Orbit keeps only a bcrypt hash.
+
+```
+mosquitto_sub -h localhost -p 1884 -u sensor1 -P '<password>' -t 'acme/sensor1/#'
+```
+
+Admin UI: `http://localhost:8084/_/`. Create the first admin with
+`docker compose exec orbit orbit superuser upsert you@example.com '<password>'`.
+
+## Commands
+
+| command | what it does |
+|---|---|
+| `device add <name> [note] [--superuser]` | new device, or a new password for an existing one |
+| `device remove <name>` | removes the device and its rules |
+| `device enable\|disable <name>` | off = logins refused within 60 s; rules stay |
+| `rule add <name\|*> <pattern> <read\|write\|readwrite\|deny>` | `*` = every login; `deny` wins |
+| `rule remove <id>` | ids are shown by `list` |
+| `list` | devices, wallets and their rules |
+| `wallet add\|remove\|enable\|disable <0x address>` | web3 whitelist (only used when `ORBIT_WEB3=1`) |
+| `proof <client-id>` | print a web3 username + password, key in `ORBIT_DEVICE_KEY` |
+| `mcp` | the same admin as MCP tools on stdin/stdout |
+| `serve`, `superuser` | PocketBase's own |
+
+## Topic rules
+
+Patterns are MQTT filters with `+` and `#`, plus `%u` (username) and `%c` (client id), e.g.
+`acme/%u/#`. A subscribe filter must not ask for more than the rule gives: `acme/+/cmd` allows
+subscribing to `acme/+/cmd` but not `acme/#`. Any matching `deny` wins over every allow. A changed rule
+or removed device takes effect within 60 s (go-auth caches answers).
+
+## Two kinds of login
+
+| | username | password |
+|---|---|---|
+| password (default) | device name | the password from `device add` |
+| web3 (`ORBIT_WEB3=1`) | wallet address `0x…` | `<unix time>.<nonce>.<0x signature>` |
+
+The web3 password is an EIP-191 `personal_sign` of:
+
+```
+<ORBIT_LOGIN_DOMAIN> login
+address: <lowercase address>
+client: <mqtt client id>
+time: <unix seconds>
+nonce: <8-64 letters or digits>
+```
+
+Orbit accepts it within 5 minutes of `time`, once per nonce, and only for a wallet on the whitelist.
+Any EVM chain's keys work: nothing here talks to a chain.
+
+## MCP
+
+Set `ORBIT_MCP_TOKEN` (32+ characters) and agents can call `POST /mcp` with
+`Authorization: Bearer <token>`. The HTTP transport is stateless: no session, every POST stands alone,
+plain JSON answers. `orbit mcp` serves the same tools over stdio.
+
+| tool | what it does |
+|---|---|
+| `orbit_list` | devices, wallets and their rules |
+| `device_add` / `device_remove` | add a device (returns its password once) / remove it |
+| `user_enable` | turn a device or wallet on or off |
+| `wallet_add` / `wallet_remove` | web3 whitelist |
+| `rule_add` / `rule_remove` | topic rules |
+| `acl_check` | dry run: username, optional password, client id, topic, access, answered as the broker would |
+| `orbit_stats` | broker traffic, login and ACL counts, usernames locked right now (HTTP only) |
+
+`GET /api/orbit/stats` returns the same numbers with a PocketBase superuser token.
+
+## Web UI
+
+Open `/orbit` (for example `http://localhost:8084/orbit`). Sign in once at `/_/`
+(the PocketBase admin, password or passkey); the page reuses that session.
+
+| Tab | What it does |
+|---|---|
+| Overview | broker `$SYS` numbers every 3 s, logins ok/denied/locked, ACL answers, locked usernames |
+| Devices & rules | add a device (password shown once), enable/disable, remove, add/delete rules |
+| ACL check | dry run: would this login, client id and topic be allowed |
+| Topics | last message on each topic, live; filter and pause |
+| Config | orbit settings (no secrets) and the Mosquitto config files, read-only |
+
+One HTML file, no build step: React 18 and htm from esm.sh, Tailwind v4 browser build from
+jsdelivr, versions pinned, and the page's CSP allows only those two hosts. The API behind it
+is `/api/orbit/*`, superusers only.
+
+The Config tab reads `ORBIT_BROKER_CONF` (default `/etc/orbit/broker`): mount
+`mosquitto/mosquitto.conf` and any `conf.d/` there read-only, as `deploy/tls-example` does.
+The Topics tab subscribes to `#` as orbit's internal superuser; set `ORBIT_WATCH_TOPICS=0`
+to turn it off.
+
+## Stats and limits
+
+Traffic comes from Mosquitto's `$SYS/broker/#` (clients, messages, bytes, 1-minute load), which orbit
+reads with an MQTT login it makes up at start and never stores. Mosquitto does not count per client, so
+there are no per-device bytes.
+
+| where | limit |
+|---|---|
+| kong (HTTP: admin, API, MCP) | 600 requests per minute per IP |
+| broker | 5000 connections per listener, 256 KiB packets, 20 in flight, 1000 queued per client |
+| orbit, MQTT login | `ORBIT_LOGIN_FAILS` wrong logins per username per minute (10), then that name is refused for the minute; at most one bcrypt per CPU at once |
+| orbit, `/api` | PocketBase's own per-IP rate limits, on |
+
+Mosquitto has no per-client message rate limit.
+
+## Behind Cloudflare (WSS on 443)
+
+Cloudflare proxies WebSockets on 443, not raw MQTT TCP (that needs Spectrum). A proxied record pointing at
+the broker's TLS WebSocket listener works: `deploy/tls-example` adds one on 443 with a self-signed cert, and a
+Cloudflare Configuration Rule sets SSL to Full for that host only.
+
+Measured on a test deploy with `mosquitto_pub`/`mosquitto_sub` round trips:
+
+| | result |
+|---|---|
+| WSS round trips through Cloudflare | 45/45 over three runs |
+| wrong password through Cloudflare | `not authorised` (a real CONNACK, not a timeout) |
+| idle 130 s, keepalive 60 | one connection, never cut |
+| idle 130 s, keepalive 300 | cut by Cloudflare after about 125 s, then reconnected |
+
+Clients behind Cloudflare should use a keepalive of 60 s or less. `max_keepalive` (600) is broker-wide, so
+it is not lowered for them: a v3.1.1 device asking for more than the maximum is refused outright.
+
+## Configuration
+
+| variable | default | meaning |
+|---|---|---|
+| `ORBIT_MQTT_PORT` | `1884` | host port for MQTT |
+| `ORBIT_WS_PORT` | `8085` | host port for MQTT over WebSocket |
+| `ORBIT_HTTP_PORT` | `8084` | host port for admin `/_/`, API, MCP (through kong) |
+| `ORBIT_WEB3` | `0` | `1` turns on wallet logins |
+| `ORBIT_LOGIN_DOMAIN` | `orbit` | first line of the signed web3 login |
+| `ORBIT_MCP_TOKEN` | empty | 32+ chars turns on MCP over HTTP |
+| `ORBIT_PASSKEY_RP_ID` | empty | host name for fingerprint (passkey) sign-in to `/_/` |
+| `ORBIT_PASSKEY_ORIGINS` | empty | its full origin, e.g. `https://mqtt.example.com` |
+| `ORBIT_LOGIN_FAILS` | `10` | wrong logins per username per minute before a lockout |
+| `ORBIT_BROKER` | `tcp://broker:1883` in compose | where orbit reads `$SYS` for stats; empty = no traffic numbers |
+| `ORBIT_WATCH_TOPICS` | on | `0` = the web UI's Topics tab does not subscribe to `#` |
+| `ORBIT_BROKER_CONF` | `/etc/orbit/broker` | broker config files shown read-only in the web UI |
+| `ORBIT_AUTH_LOG` | `0` | `1` logs every auth and ACL answer (never the password) |
+| `ORBIT_DATA` | `/pb_data` in the image | PocketBase data directory |
+
+## Development
+
+```
+cd orbit
+go test ./...
+./scripts/e2e-local.sh        # 27 checks against a real orbit, no Docker
+cd ..
+./scripts/smoke-compose.sh    # the whole stack in Docker: MQTT, WebSocket, refusals, MCP stats
+```
+
+Or `just` for the list: `just smoke`, `just load`, `just bridge`, `just keepalive`, `just all`.
+
+All state is one SQLite directory (`/pb_data`): back it up by copying it, or from the admin UI.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

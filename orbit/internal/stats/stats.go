@@ -1,0 +1,203 @@
+// Package stats answers "how busy is the broker, and who is being refused?".
+//
+//   - Counters: logins and ACL answers, counted by orbit itself since it started.
+//   - Broker: Mosquitto's own $SYS/broker/# numbers (clients, messages, bytes, load). Orbit reads them
+//     over MQTT with a login made up at start and kept only in memory (Identity), so there is no
+//     stored secret and nothing for an admin to manage. go-auth asks orbit about that login like any
+//     other, and orbit answers "superuser".
+//   - Rate limit: the usernames locked out right now.
+//
+// Mosquitto does not count traffic per client, so per-device bytes are not here.
+package stats
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	mqtt "github.com/eclipse/paho.mqtt.golang"
+
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/ratelimit"
+)
+
+// Identity is orbit's own MQTT login, for reading $SYS.
+type Identity struct{ User, Pass string }
+
+// NewIdentity makes a random login that lives only in this process.
+func NewIdentity() Identity {
+	b := make([]byte, 24)
+	_, _ = rand.Read(b)
+	return Identity{User: "orbit-sys-" + hex.EncodeToString(b[:4]), Pass: hex.EncodeToString(b[4:])}
+}
+
+// Is reports whether username/password is this identity (constant time on the password).
+func (id Identity) Is(user, pass string) bool {
+	return id.User != "" && user == id.User && subtle.ConstantTimeCompare([]byte(pass), []byte(id.Pass)) == 1
+}
+
+// Hub holds every number orbit can report.
+type Hub struct {
+	Start    time.Time
+	Fails    *ratelimit.Failures
+	FailsMax int
+
+	LoginOK, LoginDenied, LoginLocked atomic.Int64
+	ACLAllow, ACLDeny                 atomic.Int64
+
+	mu        sync.Mutex
+	sys       map[string]string
+	sysAt     time.Time
+	connected atomic.Bool
+
+	// WatchTopics: also subscribe to # and keep the last message of each topic, for the web UI.
+	// Every message is then delivered to orbit too: turn it off on a very busy broker.
+	WatchTopics bool
+	topics      map[string]*Topic
+	clients     map[string]*Client
+
+	// CPU and memory fed by the optional telegraf service on orbit/metrics/#.
+	res  map[string]*usageHist
+	host usageHist
+	msgs atomic.Int64
+}
+
+// Topic is the last message seen on one topic.
+type Topic struct {
+	Topic    string    `json:"topic"`
+	Payload  string    `json:"payload"` // at most 256 bytes, then "…"
+	Bytes    int       `json:"bytes"`
+	QoS      byte      `json:"qos"`
+	Retained bool      `json:"retained"`
+	Count    int64     `json:"count"`
+	Last     time.Time `json:"last"`
+}
+
+const maxTopics = 5000
+
+func (h *Hub) seeTopic(m mqtt.Message) {
+	h.msgs.Add(1)
+	p := m.Payload()
+	text := string(p)
+	if len(p) > 256 {
+		text = string(p[:256]) + "…"
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	t := h.topics[m.Topic()]
+	if t == nil {
+		if len(h.topics) >= maxTopics {
+			return
+		}
+		t = &Topic{Topic: m.Topic()}
+		h.topics[m.Topic()] = t
+	}
+	t.Payload, t.Bytes, t.QoS, t.Retained, t.Last = text, len(p), m.Qos(), m.Retained(), time.Now()
+	t.Count++
+}
+
+// Topics returns the topics seen, newest first, filtered by a substring, at most limit.
+func (h *Hub) Topics(filter string, limit int) (out []Topic, total int, seen int64) {
+	h.mu.Lock()
+	for _, t := range h.topics {
+		if filter == "" || strings.Contains(t.Topic, filter) {
+			out = append(out, *t)
+		}
+	}
+	total = len(h.topics)
+	h.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].Last.After(out[j].Last) })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, total, h.msgs.Load()
+}
+
+// NewHub starts counting now.
+func NewHub(fails *ratelimit.Failures, max int) *Hub {
+	return &Hub{Start: time.Now(), Fails: fails, FailsMax: max, sys: map[string]string{}, topics: map[string]*Topic{}, clients: map[string]*Client{}, res: map[string]*usageHist{}}
+}
+
+// WatchBroker subscribes to $SYS/broker/# at url (tcp://broker:1883) and keeps reconnecting.
+func (h *Hub) WatchBroker(url string, id Identity, logf func(string, ...any)) {
+	opts := mqtt.NewClientOptions().AddBroker(url).SetClientID(id.User).
+		SetUsername(id.User).SetPassword(id.Pass).
+		SetAutoReconnect(true).SetConnectRetry(true).SetConnectRetryInterval(5 * time.Second).
+		SetOnConnectHandler(func(c mqtt.Client) {
+			h.connected.Store(true)
+			c.Subscribe("$SYS/broker/#", 0, func(_ mqtt.Client, m mqtt.Message) {
+				h.mu.Lock()
+				h.sys[strings.TrimPrefix(m.Topic(), "$SYS/broker/")] = string(m.Payload())
+				h.sysAt = time.Now()
+				h.mu.Unlock()
+			})
+			c.Subscribe(MetricsTopic, 0, func(_ mqtt.Client, m mqtt.Message) { h.seeMetric(m.Payload()) })
+			if h.WatchTopics {
+				c.Subscribe("#", 0, func(_ mqtt.Client, m mqtt.Message) { h.seeTopic(m) })
+			}
+		}).
+		SetConnectionLostHandler(func(_ mqtt.Client, err error) {
+			h.connected.Store(false)
+			logf("stats: lost the broker: %v", err)
+		})
+	mqtt.NewClient(opts).Connect() // with ConnectRetry this returns at once and keeps trying
+}
+
+// Snapshot is what orbit_stats and GET /api/orbit/stats return.
+type Snapshot struct {
+	Since     time.Time                          `json:"since"`
+	Logins    struct{ OK, Denied, Locked int64 } `json:"logins"`
+	ACL       struct{ Allow, Deny int64 }        `json:"acl"`
+	RateLimit struct {
+		WrongLoginsPerMinute int      `json:"wrong_logins_per_minute"`
+		LockedNow            []string `json:"locked_now"`
+	} `json:"rate_limit"`
+	Broker struct {
+		Watching bool              `json:"watching"`
+		Updated  *time.Time        `json:"updated,omitempty"`
+		Traffic  map[string]string `json:"traffic"`
+	} `json:"broker"`
+	// Resources is CPU and memory per container and for the host, when telegraf feeds it.
+	Resources *Resources `json:"resources,omitempty"`
+}
+
+// traffic is the $SYS subset worth showing; Mosquitto publishes them every sys_interval seconds.
+var traffic = []string{
+	"uptime", "version",
+	"clients/connected", "clients/maximum", "clients/total", "subscriptions/count",
+	"messages/received", "messages/sent", "bytes/received", "bytes/sent",
+	"load/messages/received/1min", "load/messages/sent/1min",
+	"load/bytes/received/1min", "load/bytes/sent/1min", "load/connections/1min",
+	"store/messages/count", "heap/current",
+}
+
+// Snapshot reads every number at once.
+func (h *Hub) Snapshot() Snapshot {
+	var s Snapshot
+	s.Since = h.Start
+	s.Logins.OK, s.Logins.Denied, s.Logins.Locked = h.LoginOK.Load(), h.LoginDenied.Load(), h.LoginLocked.Load()
+	s.ACL.Allow, s.ACL.Deny = h.ACLAllow.Load(), h.ACLDeny.Load()
+	s.RateLimit.WrongLoginsPerMinute = h.FailsMax
+	s.RateLimit.LockedNow = h.Fails.Locked()
+	s.Broker.Watching = h.connected.Load()
+	s.Broker.Traffic = map[string]string{}
+	h.mu.Lock()
+	for _, k := range traffic {
+		if v, ok := h.sys[k]; ok {
+			s.Broker.Traffic[k] = v
+		}
+	}
+	if !h.sysAt.IsZero() {
+		t := h.sysAt
+		s.Broker.Updated = &t
+	}
+	if r := h.resourcesLocked(); r.Host != nil || len(r.Containers) > 0 {
+		s.Resources = &r
+	}
+	h.mu.Unlock()
+	return s
+}

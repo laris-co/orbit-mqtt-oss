@@ -1,0 +1,23 @@
+# go vet and go test on every push and pull request.
+name: ci
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: orbit
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: orbit/go.mod
+          cache-dependency-path: orbit/go.sum
+      - run: go vet ./...
+      - run: go test ./...

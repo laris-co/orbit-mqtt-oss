@@ -1,0 +1,421 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Orbit MQTT</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@400;500;600&display=swap">
+<script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.1.11"></script>
+<style type="text/tailwindcss">
+/* Hallmark · macrostructure: Workbench (side rail + panels) · genre: modern-minimal · tone: utilitarian
+ * theme: custom "broker console, graphite, signal amber" · paper oklch(17% 0.012 250) · accent oklch(82% 0.15 75) amber
+ * fonts: Space Grotesk (UI) + JetBrains Mono (topics, ids, config) · nav: N3 side rail · footer: none (app)
+ */
+@theme {
+  --color-paper:   oklch(17% 0.012 250);   /* page */
+  --color-panel:   oklch(21% 0.012 250);   /* panels, rail */
+  --color-raise:   oklch(26% 0.014 250);   /* inputs, hover, active rail item */
+  --color-line:    oklch(36% 0.014 250);   /* hairlines, input borders */
+  --color-ink:     oklch(96% 0.004 250);   /* primary text */
+  --color-ink-2:   oklch(84% 0.010 250);   /* secondary text */
+  --color-ink-3:   oklch(74% 0.012 250);   /* muted text, still >= 4.5:1 on raise */
+  --color-accent:  oklch(82% 0.15 75);     /* signal amber: active, primary action, focus */
+  --color-accent-ink: oklch(20% 0.03 75);  /* text on accent */
+  --color-ok:      oklch(80% 0.14 155);
+  --color-bad:     oklch(76% 0.14 25);
+  --color-bad-fill: oklch(45% 0.15 25);
+  --font-sans: "Space Grotesk", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+@layer base {
+  :root { color-scheme: dark; }
+  html, body { overflow-x: clip; }
+  body { background: var(--color-paper); color: var(--color-ink); font-family: var(--font-sans); }
+  h1, h2, h3 { font-style: normal; }
+  /* dark scrollbars everywhere, quiet thumb */
+  * { scrollbar-width: thin; scrollbar-color: var(--color-line) transparent; }
+  *::-webkit-scrollbar { width: 10px; height: 10px; }
+  *::-webkit-scrollbar-track, *::-webkit-scrollbar-corner { background: transparent; }
+  *::-webkit-scrollbar-thumb { background: var(--color-line); border-radius: 8px; border: 2px solid transparent; background-clip: content-box; }
+  /* every clickable shows the hand */
+  button:not(:disabled), a[href], select:not(:disabled), summary, label[for], [role="tab"],
+  input[type="checkbox"]:not(:disabled) { cursor: pointer; }
+  button:disabled, select:disabled, input:disabled { cursor: not-allowed; }
+  :focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+  input[type="checkbox"] { accent-color: var(--color-accent); }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: 0ms !important; animation: none !important; } }
+}
+</style>
+</head>
+<body class="min-h-dvh antialiased">
+<div id="app"></div>
+<script type="module">
+import React, { useState, useEffect, useCallback } from "https://esm.sh/react@18.3.1";
+import { createRoot } from "https://esm.sh/react-dom@18.3.1/client";
+import htm from "https://esm.sh/htm@3.1.1";
+const html = htm.bind(React.createElement);
+
+// ── auth: reuse the PocketBase admin's superuser sign-in (same origin) ──────────────────────
+function token() {
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (k && k.startsWith("__pb_superusers__")) {
+      try { const v = JSON.parse(localStorage.getItem(k)); if (v && v.token) return v.token; } catch {}
+    }
+  }
+  return "";
+}
+async function api(path, opts = {}) {
+  const r = await fetch("/api/orbit" + path, {
+    ...opts,
+    headers: { "content-type": "application/json", Authorization: token(), ...(opts.headers || {}) },
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  const j = await r.json().catch(() => ({}));
+  if (r.status === 401 || r.status === 403) throw Object.assign(new Error("Your admin sign-in expired. Sign in again at /_/."), { auth: true });
+  if (!r.ok) throw new Error(j.message || r.statusText);
+  return j;
+}
+function usePoll(fn, ms, deps = []) {
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState(null);
+  const load = useCallback(async () => {
+    try { setData(await fn()); setErr(null); } catch (e) { setErr(e); }
+  }, deps);
+  useEffect(() => { load(); if (!ms) return; const t = setInterval(load, ms); return () => clearInterval(t); }, [load, ms]);
+  return [data, err, load];
+}
+const ago = (t) => { if (!t) return "–"; const s = Math.max(0, Math.round((Date.now() - new Date(t)) / 1000)); return s < 60 ? s + " s ago" : s < 3600 ? Math.round(s / 60) + " min ago" : Math.round(s / 3600) + " h ago"; };
+const num = (v) => (v === undefined || v === null || v === "" ? "–" : isNaN(+v) ? v : (+v).toLocaleString());
+
+// ── pieces ──────────────────────────────────────────────────────────────────────────────────
+const Panel = ({ title, note, right, children }) => html`
+  <section class="rounded-lg border border-line bg-panel">
+    <header class="flex flex-wrap items-baseline gap-x-4 gap-y-2 border-b border-line px-5 py-3">
+      <h2 class="text-base font-semibold text-ink">${title}</h2>
+      ${note && html`<p class="text-sm text-ink-3">${note}</p>`}
+      ${right && html`<div class="ml-auto flex items-center gap-2">${right}</div>`}
+    </header>
+    <div class="p-5">${children}</div>
+  </section>`;
+// numbers in one strip with hairline dividers, not a grid of identical cards
+const Strip = ({ items }) => html`
+  <dl class="grid grid-cols-2 gap-px overflow-hidden rounded-md border border-line bg-line sm:grid-cols-4">
+    ${items.map(([label, value, hint]) => html`<div key=${label} class="min-w-0 bg-panel px-4 py-3">
+      <dt class="text-sm text-ink-3">${label}</dt>
+      <dd class="mt-1 truncate font-mono text-xl text-ink tabular-nums">${value}</dd>
+      ${hint && html`<dd class="mt-0.5 truncate text-sm text-ink-3">${hint}</dd>`}
+    </div>`)}
+  </dl>`;
+const Btn = ({ children, kind = "primary", ...p }) => {
+  const k = {
+    primary: "bg-accent text-accent-ink hover:brightness-110",
+    ghost: "border border-line bg-raise text-ink hover:border-ink-3",
+    danger: "border border-bad bg-transparent text-bad hover:bg-bad-fill hover:text-ink",
+  }[kind];
+  return html`<button ...${p} class=${"whitespace-nowrap rounded-md px-3 py-1.5 text-sm font-medium transition-[filter,background-color,border-color] duration-150 disabled:opacity-50 " + k + " " + (p.class || "")}>${children}</button>`;
+};
+const Input = (p) => html`<input ...${p} class=${"min-w-0 rounded-md border border-line bg-raise px-3 py-1.5 text-sm text-ink placeholder:text-ink-3 " + (p.class || "")} />`;
+const Select = ({ value, onChange, options, label }) => html`
+  <select aria-label=${label} value=${value} onChange=${onChange} class="rounded-md border border-line bg-raise px-2 py-1.5 text-sm text-ink">
+    ${options.map((o) => html`<option key=${o} value=${o}>${o}</option>`)}
+  </select>`;
+const Err = ({ e }) => e && html`<p role="alert" class="rounded-md border border-bad px-3 py-2 text-sm text-bad">${e.message || String(e)}</p>`;
+const Tag = ({ children, tone = "plain" }) => {
+  const t = { plain: "border-line text-ink-2", ok: "border-ok text-ok", bad: "border-bad text-bad", accent: "border-accent text-accent" }[tone];
+  return html`<span class=${"whitespace-nowrap rounded border px-1.5 py-0.5 text-xs font-medium " + t}>${children}</span>`;
+};
+const Loading = () => html`<p class="text-sm text-ink-3">Loading…</p>`;
+const Th = ({ children, right }) => html`<th class=${"px-3 py-2 text-sm font-medium text-ink-3 " + (right ? "text-right" : "text-left")}>${children}</th>`;
+
+// ── CPU and memory, fed by the optional telegraf service ────────────────────────────────────
+function Spark({ points, k, max }) {
+  if (!points || points.length < 2) return html`<span class="text-ink-3">–</span>`;
+  const w = 120, h = 24, top = max || Math.max(1, ...points.map((p) => p[k]));
+  const d = points.map((p, i) => `${((i / (points.length - 1)) * w).toFixed(1)},${(h - (p[k] / top) * (h - 2) - 1).toFixed(1)}`).join(" ");
+  return html`<svg width=${w} height=${h} viewBox=${`0 0 ${w} ${h}`} class="text-accent" aria-hidden="true"><polyline points=${d} fill="none" stroke="currentColor" stroke-width="1.5" /></svg>`;
+}
+function Usage() {
+  const [d, err] = usePoll(() => api("/resources"), 10000);
+  if (err) return html`<${Err} e=${err} />`;
+  if (!d) return html`<${Loading} />`;
+  const { host, containers } = d.now;
+  if (!host && containers.length === 0) return html`<p class="text-sm text-ink-3">No readings. Start the telegraf service (docker compose --profile metrics up -d) to see CPU and memory here.</p>`;
+  const H = d.history.host;
+  return html`<div class="space-y-4">
+    ${host ? html`<dl class="grid grid-cols-2 gap-px overflow-hidden rounded-md border border-line bg-line lg:grid-cols-4">
+      <div class="min-w-0 bg-panel px-4 py-3"><dt class="text-sm text-ink-3">host CPU</dt>
+        <dd class="mt-1 font-mono text-xl tabular-nums text-ink">${host.cpu_percent.toFixed(0)}%</dd>
+        <dd class="mt-1"><${Spark} points=${H} k="cpu" max=${100} /></dd></div>
+      <div class="min-w-0 bg-panel px-4 py-3"><dt class="text-sm text-ink-3">host memory</dt>
+        <dd class="mt-1 font-mono text-xl tabular-nums text-ink">${(host.mem_mb / 1024).toFixed(1)} / ${(host.mem_limit_mb / 1024).toFixed(1)} GB</dd>
+        <dd class="mt-1"><${Spark} points=${H} k="mem" max=${host.mem_limit_mb} /></dd></div>
+      <div class="min-w-0 bg-panel px-4 py-3"><dt class="text-sm text-ink-3">load, 1 min</dt>
+        <dd class="mt-1 font-mono text-xl tabular-nums text-ink">${host.load1.toFixed(2)}</dd>
+        <dd class="mt-0.5 text-sm text-ink-3">${host.cpus} cores</dd></div>
+      <div class="min-w-0 bg-panel px-4 py-3"><dt class="text-sm text-ink-3">disk /</dt>
+        <dd class=${"mt-1 font-mono text-xl tabular-nums " + (host.disk_percent >= 90 ? "text-bad" : "text-ink")}>${host.disk_percent ? host.disk_percent.toFixed(0) + "%" : "–"}</dd>
+        <dd class="mt-0.5 text-sm text-ink-3">${host.disk_total_gb ? host.disk_gb.toFixed(0) + " of " + host.disk_total_gb.toFixed(0) + " GB" : ""}</dd></div>
+    </dl>` : ""}
+    ${containers.length > 0 && html`<div class="overflow-x-auto"><table class="w-full min-w-[640px] text-sm">
+      <thead><tr class="border-b border-line"><${Th}>container</${Th}><${Th} right>CPU</${Th}><${Th}>last hour</${Th}><${Th} right>memory</${Th}><${Th}>last hour</${Th}></tr></thead>
+      <tbody>${containers.map((u) => html`<tr key=${u.name} class="border-b border-line last:border-0">
+        <td class="px-3 py-2 font-mono text-ink">${u.name}</td>
+        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink">${u.cpu_percent.toFixed(1)}%</td>
+        <td class="px-3 py-2"><${Spark} points=${d.history[u.name]} k="cpu" /></td>
+        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink">${Math.round(u.mem_mb).toLocaleString()} MB</td>
+        <td class="px-3 py-2"><${Spark} points=${d.history[u.name]} k="mem" /></td></tr>`)}</tbody>
+    </table></div>`}
+  </div>`;
+}
+
+// ── Overview ────────────────────────────────────────────────────────────────────────────────
+function Overview() {
+  const [s, err] = usePoll(() => api("/stats"), 3000);
+  if (err) return html`<${Err} e=${err} />`;
+  if (!s) return html`<${Loading} />`;
+  const t = s.broker.traffic || {};
+  return html`<div class="space-y-6">
+    <${Panel} title="Broker" note="Mosquitto $SYS, every 10 s"
+      right=${s.broker.watching ? html`<${Tag} tone="ok">live · ${ago(s.broker.updated)}</${Tag}>` : html`<${Tag} tone="accent">not watched: ORBIT_BROKER unset</${Tag}>`}>
+      <div class="space-y-3">
+        <${Strip} items=${[
+          ["clients connected", num(t["clients/connected"]), "peak " + num(t["clients/maximum"])],
+          ["subscriptions", num(t["subscriptions/count"])],
+          ["messages in / out", num(t["messages/received"]) + " / " + num(t["messages/sent"]), num(t["load/messages/received/1min"]) + " in per min"],
+          ["bytes in / out", num(t["bytes/received"]) + " / " + num(t["bytes/sent"])],
+        ]} />
+        <${Strip} items=${[
+          ["connections / min", num(t["load/connections/1min"])],
+          ["stored messages", num(t["store/messages/count"])],
+          ["uptime", t["uptime"] || "–"],
+          ["version", (t["version"] || "–").replace("mosquitto version ", "")],
+        ]} />
+      </div>
+    <//>
+    <${Panel} title="Host" note="The machine itself, then this stack's containers. From telegraf every 10 s. Container CPU is per core: 100% = one core busy.">
+      <${Usage} />
+    <//>
+    <${Panel} title="Logins and topic checks" note=${"since " + new Date(s.since).toLocaleString()}>
+      <${Strip} items=${[
+        ["logins ok", num(s.logins.OK)],
+        ["logins refused", num(s.logins.Denied)],
+        ["refused while locked", num(s.logins.Locked)],
+        ["topic checks allowed / denied", num(s.acl.Allow) + " / " + num(s.acl.Deny), "go-auth caches answers 60 s"],
+      ]} />
+      <p class="mt-4 text-sm text-ink-2">
+        After ${s.rate_limit.wrong_logins_per_minute} wrong passwords in a minute, a username is refused for the rest of that minute.
+        Locked now: ${s.rate_limit.locked_now.length ? html`<span class="font-mono text-bad">${s.rate_limit.locked_now.join(", ")}</span>` : html`<span class="text-ok">none</span>`}
+      </p>
+    <//>
+  </div>`;
+}
+
+// ── Devices ─────────────────────────────────────────────────────────────────────────────────
+function Devices() {
+  const [list, err, reload] = usePoll(() => api("/list"), 0);
+  const [name, setName] = useState(""); const [note, setNote] = useState(""); const [su, setSu] = useState(false);
+  const [shown, setShown] = useState(null); const [msg, setMsg] = useState(null); const [busy, setBusy] = useState(false);
+  const act = (fn) => async (...a) => { try { setMsg(null); await fn(...a); await reload(); } catch (e) { setMsg(e); } };
+  const add = act(async (ev) => { ev.preventDefault(); setBusy(true); try { const r = await api("/devices", { method: "POST", body: { username: name.trim(), note, superuser: su } }); setShown(r); setName(""); setNote(""); setSu(false); } finally { setBusy(false); } });
+  const toggle = act((e) => api("/enable", { method: "POST", body: { name: e.name, enabled: e.disabled } }));
+  const remove = act((e) => confirm(`Remove ${e.name} and its rules?`) && api("/devices/" + encodeURIComponent(e.name), { method: "DELETE" }));
+  const delRule = act((id) => api("/rules/" + id, { method: "DELETE" }));
+  if (err) return html`<${Err} e=${err} />`;
+  return html`<div class="space-y-6">
+    <${Panel} title="Add a device" note="Orbit makes the password and keeps only its hash.">
+      <form onSubmit=${add} class="flex flex-wrap items-center gap-2">
+        <${Input} aria-label="username" placeholder="username, e.g. sensor1" value=${name} onInput=${(e) => setName(e.target.value)} required class="w-56" />
+        <${Input} aria-label="note" placeholder="note: who owns it, what it is" value=${note} onInput=${(e) => setNote(e.target.value)} class="min-w-48 flex-1" />
+        <label for="su" class="flex items-center gap-2 text-sm text-ink-2"><input id="su" type="checkbox" checked=${su} onChange=${(e) => setSu(e.target.checked)} /> superuser</label>
+        <${Btn} type="submit" disabled=${busy}>${busy ? "Adding…" : "Add device"}</${Btn}>
+      </form>
+      ${shown && html`<div class="mt-4 rounded-md border border-ok p-4">
+        <p class="text-sm text-ok">Password for <b class="font-mono">${shown.username}</b>. Copy it now: it is shown once.</p>
+        <div class="mt-2 flex flex-wrap items-center gap-2"><code class="select-all break-all rounded bg-raise px-3 py-1.5 font-mono text-lg text-ink">${shown.password}</code>
+          <${Btn} kind="ghost" onClick=${() => navigator.clipboard.writeText(shown.password)}>Copy</${Btn}>
+          <${Btn} kind="ghost" onClick=${() => setShown(null)}>Done</${Btn}></div>
+      </div>`}
+      <div class="mt-3"><${Err} e=${msg} /></div>
+    <//>
+    ${list === null ? html`<${Loading} />` : list.length === 0 ? html`<p class="text-sm text-ink-3">No devices yet. Add one above.</p>` :
+      list.map((e) => html`<${Entry} key=${e.kind + e.name} e=${e} onToggle=${() => toggle(e)} onRemove=${() => remove(e)} onDelRule=${delRule} reload=${reload} setMsg=${setMsg} />`)}
+  </div>`;
+}
+
+function Entry({ e, onToggle, onRemove, onDelRule, reload, setMsg }) {
+  const [pattern, setPattern] = useState(e.kind === "everyone" ? "" : "acme/%u/#");
+  const [access, setAccess] = useState("readwrite");
+  const addRule = async (ev) => { ev.preventDefault(); try { await api("/rules", { method: "POST", body: { who: e.name, pattern, access } }); await reload(); } catch (x) { setMsg(x); } };
+  return html`<section class=${"rounded-lg border bg-panel " + (e.disabled ? "border-bad" : "border-line")}>
+    <header class="flex flex-wrap items-center gap-2 border-b border-line px-5 py-3">
+      <h3 class="min-w-0 truncate font-mono text-base text-ink">${e.name}</h3>
+      <${Tag}>${e.kind}</${Tag}>
+      ${e.superuser && html`<${Tag} tone="accent">superuser</${Tag}>`}
+      ${e.kind !== "everyone" && (e.disabled ? html`<${Tag} tone="bad">disabled</${Tag}>` : html`<${Tag} tone="ok">enabled</${Tag}>`)}
+      ${e.note && html`<span class="min-w-0 truncate text-sm text-ink-3">${e.note}</span>`}
+      ${e.kind !== "everyone" && html`<span class="ml-auto flex gap-2">
+        <${Btn} kind="ghost" onClick=${onToggle}>${e.disabled ? "Enable" : "Disable"}</${Btn}>
+        <${Btn} kind="danger" onClick=${onRemove}>Remove</${Btn}></span>`}
+    </header>
+    <div class="px-5 py-3">
+      <table class="w-full text-sm"><tbody>
+        ${e.rules.map((r) => html`<tr key=${r.id} class="border-b border-line last:border-0">
+          <td class="w-28 py-2"><span class=${"font-medium " + (r.access === "deny" ? "text-bad" : "text-accent")}>${r.access}</span></td>
+          <td class="break-all py-2 font-mono text-ink">${r.pattern}</td>
+          <td class="py-2 text-right"><button class="rounded px-2 py-1 text-sm text-ink-3 hover:text-bad" onClick=${() => onDelRule(r.id)} aria-label=${"delete rule " + r.pattern}>Delete</button></td></tr>`)}
+        ${e.rules.length === 0 && html`<tr><td class="py-2 text-ink-3" colspan="3">No rules: this login can use no topic.</td></tr>`}
+      </tbody></table>
+      <form onSubmit=${addRule} class="mt-3 flex flex-wrap items-center gap-2">
+        <${Select} label="access" value=${access} onChange=${(x) => setAccess(x.target.value)} options=${["read", "write", "readwrite", "deny"]} />
+        <${Input} aria-label="topic filter" value=${pattern} onInput=${(x) => setPattern(x.target.value)} placeholder="topic filter: + # %u %c" class="min-w-48 flex-1 font-mono" required />
+        <${Btn} kind="ghost" type="submit">Add rule</${Btn}>
+      </form>
+    </div>
+  </section>`;
+}
+
+// ── Clients: client ids seen through auth ───────────────────────────────────────────────────
+function Clients() {
+  const [q, setQ] = useState("");
+  const [d, err] = usePoll(() => api("/clients?limit=300&q=" + encodeURIComponent(q)), 3000, [q]);
+  if (err) return html`<${Err} e=${err} />`;
+  const tone = (l) => (l === "ok" ? "ok" : l ? "bad" : "plain");
+  return html`<${Panel} title="Clients" note="Seen through logins and topic checks since orbit started. Not a live connection list."
+    right=${html`<${Input} aria-label="filter clients" placeholder="client id or username" value=${q} onInput=${(e) => setQ(e.target.value)} class="w-56 font-mono" />`}>
+    ${!d ? html`<${Loading} />` : d.clients.length === 0 ? html`<p class="text-sm text-ink-3">No client has logged in since orbit started.</p>` : html`
+    <p class="mb-3 text-sm text-ink-3">${d.total} client ids seen · showing ${d.clients.length}</p>
+    <div class="overflow-x-auto"><table class="w-full min-w-[720px] text-sm">
+      <thead><tr class="border-b border-line"><${Th}>client id</${Th}><${Th}>username</${Th}><${Th}>last login</${Th}><${Th} right>ok / refused</${Th}><${Th}>last topic check</${Th}><${Th} right>last seen</${Th}></tr></thead>
+      <tbody>${d.clients.map((c) => html`<tr key=${c.clientid + "\u0000" + c.username} class="border-b border-line align-top last:border-0">
+        <td class="break-all px-3 py-2 font-mono text-ink">${c.clientid || html`<span class="text-ink-3">(empty)</span>`}</td>
+        <td class="break-all px-3 py-2 font-mono text-ink-2">${c.username}</td>
+        <td class="px-3 py-2">${c.login ? html`<${Tag} tone=${tone(c.login)}>${c.login}</${Tag}>` : html`<span class="text-ink-3">–</span>`}</td>
+        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${num(c.logins)} / ${num(c.denied)}</td>
+        <td class="px-3 py-2">${c.last_topic ? html`<span class=${"mr-2 text-xs font-medium " + (c.last_allowed ? "text-ok" : "text-bad")}>${c.last_access} ${c.last_allowed ? "allowed" : "denied"}</span><span class="break-all font-mono text-ink-2">${c.last_topic}</span>` : html`<span class="text-ink-3">–</span>`}</td>
+        <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${ago(c.last)}</td></tr>`)}</tbody>
+    </table></div>`}
+  <//>`;
+}
+
+// ── Topic check ─────────────────────────────────────────────────────────────────────────────
+function Check() {
+  const [f, setF] = useState({ username: "", password: "", clientid: "", topic: "", access: "write" });
+  const [out, setOut] = useState(null); const [err, setErr] = useState(null);
+  const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
+  const run = async (ev) => { ev.preventDefault(); try { setErr(null); setOut(await api("/check", { method: "POST", body: f })); } catch (e) { setErr(e); } };
+  return html`<${Panel} title="Would the broker allow it?" note="A dry run. Changes nothing and counts no failure.">
+    <form onSubmit=${run} class="grid gap-3 md:grid-cols-2">
+      <${Input} aria-label="username" placeholder="username" value=${f.username} onInput=${set("username")} required class="font-mono" />
+      <${Input} aria-label="password" placeholder="password (optional: also check the login)" type="password" value=${f.password} onInput=${set("password")} />
+      <${Input} aria-label="client id" placeholder="client id (fills %c)" value=${f.clientid} onInput=${set("clientid")} class="font-mono" />
+      <div class="flex min-w-0 gap-2"><${Select} label="access" value=${f.access} onChange=${set("access")} options=${["write", "read", "subscribe"]} />
+        <${Input} aria-label="topic" placeholder="topic or filter" value=${f.topic} onInput=${set("topic")} class="min-w-0 flex-1 font-mono" required /></div>
+      <div><${Btn} type="submit">Check</${Btn}></div>
+    </form>
+    <div class="mt-4"><${Err} e=${err} /></div>
+    ${out && html`<dl class="mt-4 grid gap-px overflow-hidden rounded-md border border-line bg-line md:grid-cols-2">
+      <div class="bg-panel px-4 py-3"><dt class="text-sm text-ink-3">login</dt><dd class="mt-1 font-mono text-xl text-ink">${out.login}</dd></div>
+      <div class="bg-panel px-4 py-3"><dt class="text-sm text-ink-3">topic</dt>
+        <dd class=${"mt-1 text-xl font-semibold " + (out.allowed ? "text-ok" : "text-bad")}>${out.allowed ? "Allowed" : "Denied"}</dd>
+        <dd class="mt-0.5 text-sm text-ink-3">${out.why}</dd></div>
+    </dl>`}
+  <//>`;
+}
+
+// ── Topics: last message per topic ──────────────────────────────────────────────────────────
+function Topics() {
+  const [q, setQ] = useState("");
+  const [paused, setPaused] = useState(false);
+  const [d, err] = usePoll(() => api("/topics?limit=300&q=" + encodeURIComponent(q)), paused ? 0 : 2000, [q, paused]);
+  if (err) return html`<${Err} e=${err} />`;
+  return html`<${Panel} title="Topics" note="Last message on each topic, every 2 s."
+    right=${html`<${Input} aria-label="filter topics" placeholder="filter" value=${q} onInput=${(e) => setQ(e.target.value)} class="w-48 font-mono" />
+      <${Btn} kind="ghost" onClick=${() => setPaused(!paused)}>${paused ? "Resume" : "Pause"}</${Btn}>`}>
+    ${!d ? html`<${Loading} />` : !d.watching ? html`<p class="text-sm text-accent">Not watching topics. Set ORBIT_BROKER and leave ORBIT_WATCH_TOPICS unset.</p>` : html`
+    <p class="mb-3 text-sm text-ink-3">${d.total} topics · ${num(d.messages_seen)} messages since start · showing ${d.topics.length}${paused ? " · paused" : ""}</p>
+    <div class="overflow-x-auto"><table class="w-full min-w-[640px] text-sm">
+      <thead><tr class="border-b border-line"><${Th}>topic</${Th}><${Th}>payload</${Th}><${Th} right>bytes</${Th}><${Th} right>count</${Th}><${Th} right>last</${Th}></tr></thead>
+      <tbody>${d.topics.map((t) => html`<tr key=${t.topic} class="border-b border-line align-top last:border-0">
+        <td class="break-all px-3 py-2 font-mono text-ink">${t.topic}${t.retained && html` <${Tag} tone="accent">retained</${Tag}>`}</td>
+        <td class="break-all px-3 py-2 font-mono text-ink-2">${t.payload}</td>
+        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${t.bytes}</td>
+        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${num(t.count)}</td>
+        <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${ago(t.last)}</td></tr>`)}</tbody>
+    </table></div>`}
+  <//>`;
+}
+
+// ── Config ──────────────────────────────────────────────────────────────────────────────────
+function Config() {
+  const [c, err] = usePoll(() => api("/config"), 0);
+  if (err) return html`<${Err} e=${err} />`;
+  if (!c) return html`<${Loading} />`;
+  const o = c.orbit;
+  const rows = [
+    ["login methods", "password" + (o.web3 ? " + web3 wallet" : " (web3 off)")],
+    ["web3 sign-in text", o.web3 ? `"${o.login_domain}"` : "–"],
+    ["wrong logins before lockout", o.wrong_logins_per_minute + " per minute per username"],
+    ["MCP over HTTP (/mcp)", o.mcp_http ? "on (token set)" : "off"],
+    ["broker for stats", o.broker || "not set"],
+    ["topic watching", o.watch_topics ? "on" : "off"],
+    ["passkey host", o.passkey_rp_id || "localhost"],
+    ["auth log", o.auth_log ? "on (never passwords)" : "off"],
+  ];
+  return html`<div class="space-y-6">
+    <${Panel} title="Orbit settings" note="From the environment at start. Secrets show only as on or off.">
+      <table class="w-full text-sm"><tbody>
+        ${rows.map(([k, v]) => html`<tr key=${k} class="border-b border-line last:border-0"><th scope="row" class="w-64 py-2 pr-4 text-left font-normal text-ink-3">${k}</th><td class="break-all py-2 font-mono text-ink">${v}</td></tr>`)}
+      </tbody></table>
+    <//>
+    <${Panel} title="Mosquitto config" note=${"Read-only, from " + o.broker_config_dir + ". Change it in the repo and redeploy: the broker reads it at start."}>
+      ${c.broker_files.length === 0 ? html`<p class="text-sm text-ink-3">No broker config found in ${o.broker_config_dir}. Mount mosquitto.conf there read-only to see it here.</p>` :
+        c.broker_files.map((f) => html`<div key=${f.name} class="mb-5 last:mb-0"><h3 class="mb-2 font-mono text-sm text-accent">${f.name}</h3>
+          <pre class="max-h-[32rem] overflow-auto rounded-md border border-line bg-paper p-4 font-mono text-[13px] leading-relaxed text-ink-2">${f.text}</pre></div>`)}
+    <//>
+  </div>`;
+}
+
+// ── shell: side rail on wide screens, a tab row on phones; one column for every view ────────
+const TABS = [
+  ["overview", "Overview", Overview], ["clients", "Clients", Clients], ["topics", "Topics", Topics],
+  ["devices", "Devices & rules", Devices], ["check", "Topic check", Check], ["config", "Config", Config],
+];
+const pick = () => (TABS.some(([k]) => k === location.hash.slice(1)) ? location.hash.slice(1) : "overview");
+function App() {
+  const [tab, setTab] = useState(pick);
+  useEffect(() => { const f = () => setTab(pick()); addEventListener("hashchange", f); return () => removeEventListener("hashchange", f); }, []);
+  if (!token()) return html`<main class="grid min-h-dvh place-items-center px-4">
+    <div class="w-full max-w-sm rounded-lg border border-line bg-panel p-8">
+      <h1 class="text-xl font-semibold text-ink">Orbit MQTT</h1>
+      <p class="mt-2 text-sm text-ink-2">Sign in to the admin first with your password or passkey, then come back to this page.</p>
+      <a href="/_/" class="mt-6 inline-block rounded-md bg-accent px-4 py-2 text-sm font-medium text-accent-ink hover:brightness-110">Sign in at /_/</a>
+    </div></main>`;
+  const [, label, View] = TABS.find(([k]) => k === tab);
+  return html`<div class="min-h-dvh lg:grid lg:grid-cols-[14rem_minmax(0,1fr)]">
+    <aside class="flex flex-col border-b border-line bg-panel lg:sticky lg:top-0 lg:h-dvh lg:border-b-0 lg:border-r">
+      <div class="flex items-center gap-3 px-5 py-4">
+        <span aria-hidden="true" class="h-2.5 w-2.5 shrink-0 rounded-full bg-accent"></span>
+        <div class="min-w-0"><p class="font-semibold text-ink">Orbit MQTT</p><p class="truncate font-mono text-xs text-ink-3">${location.host}</p></div>
+      </div>
+      <nav aria-label="sections" class="flex gap-1 overflow-x-auto px-3 pb-3 lg:flex-col lg:overflow-visible">
+        ${TABS.map(([k, l]) => html`<a key=${k} href=${"#" + k} aria-current=${tab === k ? "page" : undefined}
+          class=${"whitespace-nowrap rounded-md border-l-2 px-3 py-2 text-sm transition-colors duration-150 " + (tab === k ? "border-accent bg-raise font-semibold text-ink" : "border-transparent text-ink-2 hover:bg-raise hover:text-ink")}>${l}</a>`)}
+      </nav>
+      <a href="/_/" class="mt-auto hidden px-5 py-4 text-sm text-ink-3 hover:text-ink lg:block">PocketBase admin ↗</a>
+    </aside>
+    <main class="min-w-0 px-4 py-6 sm:px-8 lg:py-8">
+      <div class="mx-auto max-w-6xl">
+        <h1 class="mb-6 text-2xl font-semibold text-ink">${label}</h1>
+        <${View} />
+      </div>
+    </main>
+  </div>`;
+}
+createRoot(document.getElementById("app")).render(html`<${App} />`);
+</script>
+</body>
+</html>

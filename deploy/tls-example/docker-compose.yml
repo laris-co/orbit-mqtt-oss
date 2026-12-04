@@ -1,0 +1,81 @@
+# Orbit with TLS on 443, e.g. behind a Cloudflare proxied record (SSL Full for that host).
+#   cd deploy/tls-example && ./make-cert.sh <host> && docker compose -p orbit-test up -d --build
+#
+#   HTTPS  :443   -> kong 8443 (TLS, certs/)  /  -> orbit (UI /_/, API)   /mqtt -> broker 8083 (WSS)
+#   WSS    :8443  -> broker 8443 (TLS, certs/), straight to Mosquitto
+#   MQTT   :1885  -> broker 1883
+#   WS     :8086  -> broker 8083
+#
+# Devices are made with: docker compose -p orbit-test exec orbit orbit device add <name>
+services:
+  broker:
+    build: ../../mosquitto
+    restart: unless-stopped
+    depends_on: [orbit]
+    ports:
+      - "${TEST_MQTT_PORT:-1885}:1883"
+      - "${TEST_WS_PORT:-8086}:8083"
+      - "${TEST_WSS_PORT:-8443}:8443"
+    volumes:
+      - ./conf.d:/etc/mosquitto/conf.d:ro
+      - ./certs:/etc/mosquitto/certs:ro
+      - broker-data:/mosquitto/data
+
+  kong:
+    build: ../../kong
+    restart: unless-stopped
+    depends_on: [broker, orbit]
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /kong/test.yml
+      KONG_PROXY_LISTEN: "0.0.0.0:8443 ssl"
+      KONG_SSL_CERT: /certs/cert.pem
+      KONG_SSL_CERT_KEY: /certs/key.pem
+      KONG_ADMIN_LISTEN: "off"
+      KONG_NGINX_WORKER_PROCESSES: "2"
+      # rate limit by the visitor, not by the Cloudflare edge (the header can be forged by anyone who
+      # reaches :443 directly; fine for a test, firewall 443 to Cloudflare IPs for real use)
+      KONG_TRUSTED_IPS: "0.0.0.0/0,::/0"
+      KONG_REAL_IP_HEADER: CF-Connecting-IP
+      KONG_PROXY_ACCESS_LOG: /dev/stdout
+      KONG_PROXY_ERROR_LOG: /dev/stderr
+    ports:
+      - "${TEST_HTTPS_PORT:-443}:8443"
+    volumes:
+      - ./kong.yml:/kong/test.yml:ro
+      - ./certs:/certs:ro
+
+  orbit:
+    build: ../../orbit
+    restart: unless-stopped
+    environment:
+      ORBIT_BROKER: tcp://broker:1883
+      ORBIT_AUTH_LOG: "1"
+      ORBIT_PASSKEY_RP_ID: ${TEST_HOST:-mqtt.example.com}
+      ORBIT_PASSKEY_ORIGINS: https://${TEST_HOST:-mqtt.example.com}
+      ORBIT_METRICS_PASSWORD: ${ORBIT_METRICS_PASSWORD:-}
+      ORBIT_MCP_TOKEN: ${ORBIT_MCP_TOKEN:-}   # 32+ random chars; keep it out of git
+    volumes:
+      - orbit-data:/pb_data
+      # the broker's config, read-only, for the web UI's Config tab (/orbit#config)
+      - ../../mosquitto/mosquitto.conf:/etc/orbit/broker/mosquitto.conf:ro
+      - ./conf.d:/etc/orbit/broker/conf.d:ro
+
+  telegraf:
+    build: ../../telegraf
+    restart: unless-stopped
+    user: "telegraf:${DOCKER_GID:-988}"
+    environment:
+      ORBIT_METRICS_PASSWORD: ${ORBIT_METRICS_PASSWORD:?}
+      ORBIT_METRICS_CONTAINERS: orbit-test-*   # the compose project's containers
+      HOST_PROC: /hostfs/proc
+      HOST_SYS: /hostfs/sys
+      HOST_MOUNT_PREFIX: /hostfs
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /:/hostfs:ro                                # the host's CPU, memory, load and disk
+    depends_on: [broker]
+
+volumes:
+  broker-data:
+  orbit-data:

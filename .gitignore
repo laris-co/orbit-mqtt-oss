@@ -1,0 +1,8 @@
+.env
+*.db
+*.db-*
+node_modules/
+.mcp.json
+orbit/bin/
+orbit/pb_data/
+deploy/tls-example/certs/

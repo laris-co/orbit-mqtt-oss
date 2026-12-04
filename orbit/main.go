@@ -1,0 +1,445 @@
+// orbit: the Orbit MQTT auth service, admin and CLI in one binary.
+//
+//	orbit serve --http 0.0.0.0:8090     # PocketBase + /goauth/* for go-auth + /mcp for agents
+//	orbit mcp                           # the same MCP tools on stdio
+//	orbit device add acme "Acme LED displays"
+//	orbit rule add acme 'Acme/#' readwrite
+//	orbit wallet add 0xabc... "LED 1"
+//	orbit list
+//
+// A device proves itself one of two ways:
+//
+//	password:  username + password, a bcrypt hash in the devices collection
+//	web3:      username = wallet address, password = time.nonce.signature (EIP-191), wallet whitelisted
+package main
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"log"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
+	"github.com/nat-build-with-oracle/pocketbase/plugins/passkey"
+	"github.com/pocketbase/pocketbase"
+	"github.com/pocketbase/pocketbase/apis"
+	"github.com/pocketbase/pocketbase/core"
+	"github.com/spf13/cobra"
+
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/acl"
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/admin"
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/mcpserver"
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/ratelimit"
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/stats"
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/store"
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/web3"
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/webui"
+)
+
+func main() {
+	// Dev mode off unless --dev: PocketBase guesses dev from a temp-dir binary and then prints
+	// every SQL statement, bcrypt hashes included.
+	// ORBIT_DATA sets the default --dir, so `orbit device add ...` inside the container needs no flag.
+	app := pocketbase.NewWithConfig(pocketbase.Config{DefaultDev: false, DefaultDataDir: os.Getenv("ORBIT_DATA")})
+	verifier := web3.NewVerifier()
+	if d := os.Getenv("ORBIT_LOGIN_DOMAIN"); d != "" {
+		web3.Domain = d + " login" // devices sign "<host> login" as the first line
+	}
+
+	// Fingerprint / Face ID sign-in for the /_/ admin: our own plugin on upstream PocketBase
+	// (github.com/nat-build-with-oracle/pocketbase, plugins/passkey). WebAuthn needs HTTPS and an
+	// RP ID equal to the host name people open, e.g. ORBIT_PASSKEY_RP_ID=mqtt.example.com
+	// ORBIT_PASSKEY_ORIGINS=https://mqtt.example.com. Empty + a loopback bind = localhost.
+	var origins []string
+	for _, o := range strings.Split(os.Getenv("ORBIT_PASSKEY_ORIGINS"), ",") {
+		if o = strings.TrimSpace(o); o != "" {
+			origins = append(origins, o)
+		}
+	}
+	passkey.MustRegister(app, passkey.Config{
+		RPID:          os.Getenv("ORBIT_PASSKEY_RP_ID"),
+		Origins:       origins,
+		RPDisplayName: "Orbit MQTT",
+		AdminButton:   true,
+	})
+	logAuth := os.Getenv("ORBIT_AUTH_LOG") == "1"
+	// Phase 1 is password + ACL only. Wallet logins are built and tested but off until ORBIT_WEB3=1.
+	web3On := os.Getenv("ORBIT_WEB3") == "1"
+	// Login guard: ORBIT_LOGIN_FAILS wrong logins per username per minute (default 10), then that
+	// username is refused for the rest of the minute without a bcrypt. At most one password check per
+	// CPU runs at once.
+	maxFails := 10
+	if n, err := strconv.Atoi(os.Getenv("ORBIT_LOGIN_FAILS")); err == nil && n > 0 {
+		maxFails = n
+	}
+	fails := ratelimit.NewFailures(maxFails, time.Minute)
+	gate := ratelimit.NewGate(runtime.NumCPU())
+	hub := stats.NewHub(fails, maxFails)
+	// Orbit's own MQTT login, for reading the broker's $SYS numbers. Made up now, never stored.
+	sys := stats.NewIdentity()
+
+	app.OnBootstrap().BindFunc(func(e *core.BootstrapEvent) error {
+		if err := e.Next(); err != nil {
+			return err
+		}
+		if err := store.Ensure(e.App); err != nil {
+			return err
+		}
+		// PocketBase's own per-IP limits for /api (admin login, records). Kong limits /, too.
+		if st := e.App.Settings(); !st.RateLimits.Enabled {
+			st.RateLimits.Enabled = true
+			return e.App.Save(st)
+		}
+		return nil
+	})
+
+	app.OnServe().BindFunc(func(se *core.ServeEvent) error {
+		metrics := stats.Identity{}
+		if pw := os.Getenv("ORBIT_METRICS_PASSWORD"); len(pw) >= 16 {
+			metrics = stats.Identity{User: metricsUser, Pass: pw}
+		}
+		mqtt := mqttRoutes{app: se.App, verifier: verifier, log: logAuth, web3: web3On, fails: fails, gate: gate, hub: hub, sys: sys, metrics: metrics}
+		se.Router.POST("/goauth/user", mqtt.user)
+		se.Router.POST("/goauth/superuser", mqtt.superuser)
+		se.Router.POST("/goauth/acl", mqtt.acl)
+		// MCP for agents, only with a token. Kong passes /mcp through; the token is the gate.
+		if tok := os.Getenv("ORBIT_MCP_TOKEN"); len(tok) >= 32 {
+			se.Router.Any("/mcp", apis.WrapStdHandler(mcpserver.HTTPHandler(se.App, hub, tok)))
+		} else if tok != "" {
+			se.App.Logger().Warn("ORBIT_MCP_TOKEN shorter than 32 characters: /mcp is off")
+		}
+		// The web UI (/orbit) and its API (/api/orbit/*, superusers only).
+		brokerURL := os.Getenv("ORBIT_BROKER")
+		hub.WatchTopics = brokerURL != "" && os.Getenv("ORBIT_WATCH_TOPICS") != "0"
+		confDir := os.Getenv("ORBIT_BROKER_CONF")
+		if confDir == "" {
+			confDir = "/etc/orbit/broker"
+		}
+		admin.Routes(se, hub, admin.Settings{
+			Web3: web3On, LoginDomain: web3.Domain, WrongLoginsMin: maxFails,
+			MCP: len(os.Getenv("ORBIT_MCP_TOKEN")) >= 32, Broker: brokerURL, WatchTopics: hub.WatchTopics,
+			PasskeyRPID: os.Getenv("ORBIT_PASSKEY_RP_ID"), AuthLog: logAuth, BrokerConfigDir: confDir,
+		})
+		webui.Routes(se)
+		// ORBIT_BROKER=tcp://broker:1883 turns on traffic numbers; empty = off.
+		if url := brokerURL; url != "" {
+			hub.WatchBroker(url, sys, func(f string, a ...any) { se.App.Logger().Warn(fmt.Sprintf(f, a...)) })
+			hub.LogResources(5*time.Minute, func(f string, a ...any) { se.App.Logger().Info(fmt.Sprintf(f, a...)) })
+		}
+		return se.Next()
+	})
+
+	app.RootCmd.AddCommand(deviceCmd(app), walletCmd(app), ruleCmd(app), listCmd(app), proofCmd(), mcpCmd(app))
+
+	if err := app.Start(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// ── the HTTP backend mosquitto-go-auth calls ────────────────────────────────────────────────
+// JSON in (auth_opt_http_params_mode json), status out (auth_opt_http_response_mode status):
+// 200 = allow, 403 = deny. Kong refuses /goauth/*: only the broker, on the compose network,
+// reaches these.
+
+// metricsUser is the MQTT login of the optional telegraf service (ORBIT_METRICS_PASSWORD).
+const metricsUser = "orbit-metrics"
+
+type mqttRoutes struct {
+	app      core.App
+	verifier *web3.Verifier
+	log      bool
+	web3     bool
+	fails    *ratelimit.Failures
+	gate     ratelimit.Gate
+	hub      *stats.Hub
+	sys      stats.Identity
+	metrics  stats.Identity // telegraf: may only write orbit/metrics/#; empty = no such login
+}
+
+type goAuthBody struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+	ClientID string `json:"clientid"`
+	Topic    string `json:"topic"`
+	Acc      int    `json:"acc"`
+}
+
+func (m mqttRoutes) logf(format string, args ...any) {
+	if m.log {
+		m.app.Logger().Info(fmt.Sprintf(format, args...))
+	}
+}
+
+func allow(e *core.RequestEvent) error { return e.NoContent(200) }
+func deny(e *core.RequestEvent) error  { return e.NoContent(403) }
+
+func (m mqttRoutes) user(e *core.RequestEvent) error {
+	var b goAuthBody
+	if err := e.BindBody(&b); err != nil || b.Username == "" {
+		return deny(e)
+	}
+	if m.sys.Is(b.Username, b.Password) {
+		return allow(e)
+	}
+	if b.Username == metricsUser { // never a stored device, whatever the password
+		if m.metrics.Is(b.Username, b.Password) {
+			return allow(e)
+		}
+		m.logf("mqtt user %s %s DENY: metrics login", b.Username, b.ClientID)
+		return deny(e)
+	}
+	key := strings.ToLower(b.Username)
+	if m.fails.Blocked(key) {
+		m.hub.LoginLocked.Add(1)
+		m.hub.SeeLogin(b.ClientID, b.Username, "locked")
+		m.logf("mqtt user %s %s DENY: too many wrong logins, wait a minute", b.Username, b.ClientID)
+		return deny(e)
+	}
+	if m.web3 && web3.IsAddress(b.Username) {
+		if err := m.verifier.Verify(b.Username, b.ClientID, b.Password); err != nil {
+			if err != web3.ErrReplay {
+				m.fails.Fail(key)
+			}
+			m.hub.LoginDenied.Add(1)
+			m.hub.SeeLogin(b.ClientID, b.Username, "wrong")
+			m.logf("mqtt user %s %s web3 DENY: %v", b.Username, b.ClientID, err)
+			return deny(e)
+		}
+		if !store.WalletAllowed(m.app, b.Username) {
+			m.hub.LoginDenied.Add(1)
+			m.hub.SeeLogin(b.ClientID, b.Username, "not allowed")
+			m.logf("mqtt user %s %s web3 DENY: not whitelisted", b.Username, b.ClientID)
+			return deny(e)
+		}
+		m.hub.LoginOK.Add(1)
+		m.hub.SeeLogin(b.ClientID, b.Username, "ok")
+		m.logf("mqtt user %s %s web3 ok", b.Username, b.ClientID)
+		return allow(e)
+	}
+	if !m.gate.Do(func() bool { return store.CheckPassword(m.app, b.Username, b.Password) }) {
+		m.fails.Fail(key)
+		m.hub.LoginDenied.Add(1)
+		m.hub.SeeLogin(b.ClientID, b.Username, "wrong")
+		m.logf("mqtt user %s %s password DENY", b.Username, b.ClientID)
+		return deny(e)
+	}
+	m.fails.Reset(key)
+	m.hub.LoginOK.Add(1)
+	m.hub.SeeLogin(b.ClientID, b.Username, "ok")
+	m.logf("mqtt user %s %s password ok", b.Username, b.ClientID)
+	return allow(e)
+}
+
+func (m mqttRoutes) superuser(e *core.RequestEvent) error {
+	var b goAuthBody
+	if err := e.BindBody(&b); err != nil {
+		return deny(e)
+	}
+	if b.Username == metricsUser {
+		return deny(e)
+	}
+	if b.Username == m.sys.User || store.IsSuperuser(m.app, b.Username) {
+		return allow(e)
+	}
+	return deny(e)
+}
+
+func (m mqttRoutes) acl(e *core.RequestEvent) error {
+	var b goAuthBody
+	if err := e.BindBody(&b); err != nil || b.Username == "" || b.Topic == "" {
+		return deny(e)
+	}
+	user := b.Username
+	if web3.IsAddress(user) {
+		user = strings.ToLower(user)
+	}
+	if user == m.sys.User {
+		return allow(e)
+	}
+	if user == metricsUser { // telegraf publishes CPU and memory here, and nothing else
+		if m.metrics.User != "" && b.Acc == acl.AccWrite && strings.HasPrefix(b.Topic, "orbit/metrics/") {
+			return allow(e)
+		}
+		return deny(e)
+	}
+	if store.IsSuperuser(m.app, user) {
+		m.hub.SeeACL(b.ClientID, user, b.Topic, b.Acc, true)
+		return allow(e)
+	}
+	rules, err := store.RulesFor(m.app, user)
+	if err != nil {
+		return deny(e)
+	}
+	// Counts are of questions go-auth asks; its 60 s cache answers the repeats.
+	ok := acl.Check(rules, user, b.ClientID, b.Topic, b.Acc)
+	m.logf("mqtt acl %s %s %d %s %v", user, b.ClientID, b.Acc, b.Topic, ok)
+	m.hub.SeeACL(b.ClientID, user, b.Topic, b.Acc, ok)
+	if !ok {
+		m.hub.ACLDeny.Add(1)
+		return deny(e)
+	}
+	m.hub.ACLAllow.Add(1)
+	return allow(e)
+}
+
+// ── CLI ─────────────────────────────────────────────────────────────────────────────────────
+
+func deviceCmd(app *pocketbase.PocketBase) *cobra.Command {
+	cmd := &cobra.Command{Use: "device", Short: "password devices"}
+	var superuser bool
+	add := &cobra.Command{
+		Use:   "add <username> [note]",
+		Short: "new device, or a new password for an existing one (printed once)",
+		Args:  cobra.RangeArgs(1, 2),
+		RunE: func(c *cobra.Command, args []string) error {
+			note := ""
+			if len(args) > 1 {
+				note = args[1]
+			}
+			pw := os.Getenv("ORBIT_PASSWORD")
+			if pw == "" {
+				pw = store.NewPassword()
+			}
+			if err := store.SetDevice(app, args[0], pw, note, superuser); err != nil {
+				return err
+			}
+			fmt.Printf("user %s\npassword %s\n(shown once: give it to the owner, it is not stored)\n", args[0], pw)
+			return nil
+		},
+	}
+	add.Flags().BoolVar(&superuser, "superuser", false, "may use every topic")
+	rm := &cobra.Command{
+		Use: "remove <username>", Short: "remove a device and its rules", Args: cobra.ExactArgs(1),
+		RunE: func(c *cobra.Command, args []string) error { return store.Remove(app, store.Devices, args[0]) },
+	}
+	cmd.AddCommand(add, rm)
+	cmd.AddCommand(onOffCmds(app, store.Devices, "<username>")...)
+	return cmd
+}
+
+// onOffCmds are `enable` and `disable` for devices or wallets: off keeps the login and its rules.
+func onOffCmds(app *pocketbase.PocketBase, collection, arg string) []*cobra.Command {
+	mk := func(use, short string, disabled bool) *cobra.Command {
+		return &cobra.Command{
+			Use: use + " " + arg, Short: short, Args: cobra.ExactArgs(1),
+			RunE: func(c *cobra.Command, args []string) error {
+				return store.SetDisabled(app, collection, args[0], disabled)
+			},
+		}
+	}
+	return []*cobra.Command{
+		mk("enable", "allow its logins again", false),
+		mk("disable", "refuse its logins (within 60 s); its rules stay", true),
+	}
+}
+
+func walletCmd(app *pocketbase.PocketBase) *cobra.Command {
+	cmd := &cobra.Command{Use: "wallet", Short: "web3 whitelist"}
+	add := &cobra.Command{
+		Use: "add <0xaddress> [note]", Short: "whitelist a wallet", Args: cobra.RangeArgs(1, 2),
+		RunE: func(c *cobra.Command, args []string) error {
+			if !web3.IsAddress(args[0]) {
+				return fmt.Errorf("not a wallet address: %s", args[0])
+			}
+			note := ""
+			if len(args) > 1 {
+				note = args[1]
+			}
+			return store.SetWallet(app, args[0], note)
+		},
+	}
+	rm := &cobra.Command{
+		Use: "remove <0xaddress>", Short: "remove a wallet and its rules", Args: cobra.ExactArgs(1),
+		RunE: func(c *cobra.Command, args []string) error { return store.Remove(app, store.Wallets, args[0]) },
+	}
+	cmd.AddCommand(add, rm)
+	cmd.AddCommand(onOffCmds(app, store.Wallets, "<0xaddress>")...)
+	return cmd
+}
+
+func ruleCmd(app *pocketbase.PocketBase) *cobra.Command {
+	cmd := &cobra.Command{Use: "rule", Short: "topic rules"}
+	add := &cobra.Command{
+		Use:   "add <who|*> <pattern> <read|write|readwrite|deny>",
+		Short: "who = a device, a wallet address, or * for everyone; deny wins",
+		Args:  cobra.ExactArgs(3),
+		RunE: func(c *cobra.Command, args []string) error {
+			return store.AddRule(app, args[0], args[1], acl.Access(args[2]))
+		},
+	}
+	rm := &cobra.Command{
+		Use: "remove <id>", Short: "remove a rule (ids from list)", Args: cobra.ExactArgs(1),
+		RunE: func(c *cobra.Command, args []string) error { return store.Remove(app, store.Rules, args[0]) },
+	}
+	cmd.AddCommand(add, rm)
+	return cmd
+}
+
+// mcpCmd serves the MCP tools on stdio, for an agent on the same machine.
+func mcpCmd(app *pocketbase.PocketBase) *cobra.Command {
+	return &cobra.Command{
+		Use:   "mcp",
+		Short: "serve the admin as MCP tools on stdin/stdout",
+		RunE: func(c *cobra.Command, args []string) error {
+			return mcpserver.RunStdio(c.Context(), app)
+		},
+	}
+}
+
+// proofCmd prints a web3 login for a device, the same way device firmware should build one.
+// The key comes from ORBIT_DEVICE_KEY (hex), never from an argument, so it stays out of shell history.
+func proofCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "proof <client-id>",
+		Short: "print username + password for a web3 login (key in ORBIT_DEVICE_KEY)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(c *cobra.Command, args []string) error {
+			raw, err := hex.DecodeString(strings.TrimPrefix(os.Getenv("ORBIT_DEVICE_KEY"), "0x"))
+			if err != nil || len(raw) != 32 {
+				return fmt.Errorf("ORBIT_DEVICE_KEY must be a 32-byte hex private key")
+			}
+			key := secp256k1.PrivKeyFromBytes(raw)
+			nonce := hex.EncodeToString(randomBytes(8))
+			fmt.Printf("username %s\npassword %s\n", web3.AddressOf(key.PubKey()),
+				web3.Password(key, args[0], time.Now().Unix(), nonce))
+			return nil
+		},
+	}
+}
+
+func randomBytes(n int) []byte {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return b
+}
+
+func listCmd(app *pocketbase.PocketBase) *cobra.Command {
+	return &cobra.Command{
+		Use: "list", Short: "devices, wallets and their rules",
+		RunE: func(c *cobra.Command, args []string) error {
+			entries, err := store.List(app)
+			if err != nil {
+				return err
+			}
+			for _, e := range entries {
+				flags := ""
+				if e.Superuser {
+					flags += " [superuser]"
+				}
+				if e.Disabled {
+					flags += " [disabled]"
+				}
+				fmt.Printf("%s %s%s  %s\n", e.Kind, e.Name, flags, e.Note)
+				for _, r := range e.Rules {
+					fmt.Printf("    %s  %-9s %s\n", r.ID, r.Access, r.Pattern)
+				}
+			}
+			return nil
+		},
+	}
+}

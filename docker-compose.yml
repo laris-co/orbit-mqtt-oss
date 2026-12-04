@@ -1,0 +1,78 @@
+# Orbit MQTT: docker compose up -d   (prebuilt images from ghcr.io; add --build to build from source)      (settings in .env, see .env.example)
+#
+#   device ── MQTT       :1884 ─────────────────► broker:1883 ─┐
+#   device ── WebSocket  :8085 ─────────────────► broker:8083 ─┤ go-auth asks orbit:8090/goauth/*
+#   people ── HTTP       :8084 /_/ /api /mcp ─► kong ─► orbit:8090 ◄┘
+#
+# MQTT goes straight to Mosquitto (TCP and WebSocket); kong is the gateway for HTTP only.
+# orbit publishes no port; /goauth/* is refused by kong.
+# TLS: put kong (or a proxy) in front on 443 with your certificate; see deploy/tls-example.
+services:
+  kong:
+    image: ghcr.io/laris-co/orbit-mqtt-oss/kong:${ORBIT_TAG:-latest}
+    build: ./kong          # kong:3.9 + kong/kong.yml
+    restart: unless-stopped
+    depends_on: [broker, orbit]
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /kong/kong.yml
+      KONG_PROXY_LISTEN: "0.0.0.0:8000"
+      KONG_NGINX_WORKER_PROCESSES: "2"   # default is one per CPU, about 2 GiB on a big box
+      KONG_ADMIN_LISTEN: "off"
+      KONG_PROXY_ACCESS_LOG: /dev/stdout
+      KONG_PROXY_ERROR_LOG: /dev/stderr
+    ports:
+      - "${ORBIT_HTTP_PORT:-8084}:8000"   # admin /_/, API /api, MCP /mcp
+
+  broker:
+    image: ghcr.io/laris-co/orbit-mqtt-oss/broker:${ORBIT_TAG:-latest}
+    build: ./mosquitto     # mosquitto-go-auth (pinned by digest) + mosquitto/mosquitto.conf
+    restart: unless-stopped
+    depends_on: [orbit]
+    ports:
+      - "${ORBIT_MQTT_PORT:-1884}:1883"   # MQTT (TCP)
+      - "${ORBIT_WS_PORT:-8085}:8083"     # MQTT over WebSocket
+    volumes:
+      - broker-data:/mosquitto/data
+
+  orbit:
+    image: ghcr.io/laris-co/orbit-mqtt-oss/orbit:${ORBIT_TAG:-latest}   # prebuilt; `docker compose build` makes it from ./orbit
+    build: ./orbit
+    restart: unless-stopped
+    environment:
+      ORBIT_AUTH_LOG: ${ORBIT_AUTH_LOG:-0}
+      ORBIT_PASSKEY_RP_ID: ${ORBIT_PASSKEY_RP_ID:-}
+      ORBIT_PASSKEY_ORIGINS: ${ORBIT_PASSKEY_ORIGINS:-}
+      ORBIT_WEB3: ${ORBIT_WEB3:-0}                  # phase 1: off. 1 = wallet logins on
+      ORBIT_LOGIN_DOMAIN: ${ORBIT_LOGIN_DOMAIN:-}   # first line devices sign, "<domain> login"
+      ORBIT_MCP_TOKEN: ${ORBIT_MCP_TOKEN:-}         # 32+ chars turns on POST /mcp; empty = off
+      ORBIT_LOGIN_FAILS: ${ORBIT_LOGIN_FAILS:-10}   # wrong logins per username per minute, then refused
+      ORBIT_BROKER: tcp://broker:1883               # orbit reads $SYS here for orbit_stats traffic
+      ORBIT_METRICS_PASSWORD: ${ORBIT_METRICS_PASSWORD:-}  # 16+ chars = the telegraf login; empty = none
+    volumes:
+      - orbit-data:/pb_data   # the whole state: devices, wallets, rules, admins, passkeys
+    # no ports: kong for people, broker for /goauth
+
+  # Optional: CPU and memory of these containers and the host, fed to orbit over MQTT for the web
+  # UI and MCP orbit_stats. Reads the Docker socket (read-only mount, but the socket itself can
+  # drive Docker), so it is off unless asked for:  docker compose --profile metrics up -d
+  telegraf:
+    image: ghcr.io/laris-co/orbit-mqtt-oss/telegraf:${ORBIT_TAG:-latest}   # prebuilt; `docker compose build` makes it from ./telegraf
+    build: ./telegraf
+    profiles: ["metrics"]
+    restart: unless-stopped
+    user: "telegraf:${DOCKER_GID:-0}"            # the socket's group: stat -c %g /var/run/docker.sock
+    environment:
+      ORBIT_METRICS_PASSWORD: ${ORBIT_METRICS_PASSWORD:?set ORBIT_METRICS_PASSWORD (16+ chars) in .env}
+      ORBIT_METRICS_CONTAINERS: ${ORBIT_METRICS_CONTAINERS:-orbit*}
+      HOST_PROC: /hostfs/proc
+      HOST_SYS: /hostfs/sys
+      HOST_MOUNT_PREFIX: /hostfs
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /:/hostfs:ro                                # the host's CPU, memory, load and disk
+    depends_on: [broker]
+
+volumes:
+  broker-data:
+  orbit-data:
