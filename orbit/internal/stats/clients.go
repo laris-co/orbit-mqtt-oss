@@ -36,6 +36,67 @@ type Client struct {
 
 const maxClients = 5000
 
+// History is what changed since the last TakeHistory, for orbit_clients and orbit_client_events.
+type History struct {
+	Rows   []HistoryRow
+	Events []HistoryEvent
+}
+
+// HistoryRow holds the counts added since the last take (not totals).
+type HistoryRow struct {
+	ClientID, Username, Addr, Ended      string
+	First, Last                          time.Time
+	LoginsOK, LoginsBad, Connects, Drops int64
+}
+
+// HistoryEvent is one login answer, connect or disconnect.
+type HistoryEvent struct {
+	T                        time.Time
+	ClientID, Username, Kind string
+	Detail                   string
+}
+
+const maxPending = 50000 // events kept between saves; beyond it they are dropped (counted)
+
+func (h *Hub) delta(clientID, user string) *HistoryRow {
+	if h.pending == nil {
+		h.pending = map[string]*HistoryRow{}
+	}
+	key := clientID + "\x00" + user
+	d := h.pending[key]
+	if d == nil {
+		d = &HistoryRow{ClientID: clientID, Username: user, First: time.Now()}
+		h.pending[key] = d
+	}
+	d.Last = time.Now()
+	return d
+}
+
+func (h *Hub) event(clientID, user, kind, detail string) {
+	if len(h.events) >= maxPending {
+		h.eventsDropped++
+		return
+	}
+	h.events = append(h.events, HistoryEvent{time.Now(), clientID, user, kind, detail})
+}
+
+// TakeHistory returns the changes since the last call and forgets them.
+func (h *Hub) TakeHistory() History {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := History{Events: h.events}
+	for _, d := range h.pending {
+		out.Rows = append(out.Rows, *d)
+	}
+	h.pending, h.events = nil, nil
+	return out
+}
+
+// drop: the broker ended the connection for the client (not a clean disconnect).
+func drop(why string) bool {
+	return why != "disconnected" && why != "disconnected, not authorised" && why != "replaced by a new connection" && !strings.HasPrefix(why, "already connected")
+}
+
 func (h *Hub) client(clientID, user string) *Client {
 	key := clientID + "\x00" + user
 	c := h.clients[key]
@@ -79,6 +140,10 @@ func (h *Hub) SeeLog(line string) {
 		c.State, c.Since, c.Addr, c.MQTT, c.Ended = "online", c.Last, m[1], mqttVersion[m[3]], ""
 		c.Keepalive, _ = strconv.Atoi(m[4])
 		h.online[m[2]] = c
+		d := h.delta(m[2], m[5])
+		d.Connects++
+		d.Addr = m[1]
+		h.event(m[2], m[5], "connect", m[1]+" MQTT "+c.MQTT)
 		return
 	}
 	for _, re := range logGone {
@@ -105,6 +170,12 @@ func (h *Hub) SeeLog(line string) {
 }
 
 func (h *Hub) end(c *Client, why string) {
+	d := h.delta(c.ClientID, c.Username)
+	d.Ended = why
+	if drop(why) {
+		d.Drops++
+	}
+	h.event(c.ClientID, c.Username, "disconnect", why)
 	c.State, c.Since, c.Ended = "offline", time.Now(), why
 	c.Last = c.Since
 	if h.online[c.ClientID] == c {
@@ -131,6 +202,17 @@ func (h *Hub) Online() int {
 	return len(h.online)
 }
 
+// OnlineByUser counts the client ids connected now per username.
+func (h *Hub) OnlineByUser() map[string]int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := map[string]int{}
+	for _, c := range h.online {
+		out[c.Username]++
+	}
+	return out
+}
+
 // SeeLogin records a login answer: ok, wrong or locked.
 func (h *Hub) SeeLogin(clientID, user, answer string) {
 	h.mu.Lock()
@@ -143,6 +225,20 @@ func (h *Hub) SeeLogin(clientID, user, answer string) {
 			c.Denied++
 		}
 	}
+	if h.clients[clientID+"\x00"+user] == nil {
+		return // over maxClients (a scanner trying names): not kept, in memory or in the database
+	}
+	d := h.delta(clientID, user)
+	if answer == "ok" {
+		d.LoginsOK++
+	} else {
+		d.LoginsBad++
+	}
+	kind := map[string]string{"ok": "login_ok", "wrong": "login_wrong", "locked": "login_locked"}[answer]
+	if kind == "" {
+		kind = "login_refused"
+	}
+	h.event(clientID, user, kind, answer)
 }
 
 // SeeACL records an ACL answer (acc: 1 read, 2 write, 4 subscribe).

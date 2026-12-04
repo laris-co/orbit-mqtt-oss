@@ -96,9 +96,9 @@ session, every POST stands alone, plain JSON answers. `orbit mcp` serves the sam
 
 | scope | tools |
 |---|---|
-| (every token) | `orbit_list`, `orbit_stats`, `orbit_clients`, `orbit_topics`, `orbit_rates`, `orbit_telemetry`, `orbit_config`, `orbit_version`, `acl_check` without a password |
+| (every token) | `orbit_list`, `orbit_stats`, `orbit_clients`, `orbit_topics`, `orbit_rates`, `orbit_telemetry`, `retained_list`, `user_activity`, `client_history`, `orbit_config`, `orbit_version`, `acl_check` without a password |
 | `users` | `device_add`, `device_remove`, `user_enable`, `wallet_add`, `wallet_remove`, `acl_check` with a password |
-| `acl` | `rule_add`, `rule_remove` |
+| `acl` | `rule_add`, `rule_remove`, `retained_clear` |
 
 - Tokens and OAuth grants sit in one list in the MCP tab: kind, scopes, calls, last use. Off or removed
   = 401 at once. Orbit keeps only a token's SHA-256. No MCP tool can make a token.
@@ -120,6 +120,10 @@ session, every POST stands alone, plain JSON answers. `orbit mcp` serves the sam
 | `orbit_stats` | broker traffic, login and ACL counts, usernames locked right now, host and container CPU/memory (HTTP only) |
 | `orbit_clients` | client ids seen: online or offline (from the broker's connect and disconnect log lines), since when, address, username, last login answer, last topic checked; `state` filters (HTTP only) |
 | `orbit_telemetry` | what orbit spends its time on: calls, errors and avg / p50 / p95 / p99 / max ms per HTTP route, slow function and MCP call (HTTP only) |
+| `retained_list` | retained messages the broker stores, per topic root: stale (stored, no live message since orbit started watching) or active; `filter` and `state` narrow it (HTTP only) |
+| `retained_clear` | clear retained messages under a topic filter; `dry_run` is true unless set to false, `$` topics and an empty filter are refused (HTTP only) |
+| `user_activity` | per login: client ids, online now, logins ok and refused, connects and drops, last seen, kept in orbit's database; with `username`, that login's client ids (HTTP only) |
+| `client_history` | stored events (login ok, wrong password, locked, connect, disconnect with the reason) by username, client id or kind; kept `ORBIT_CLIENT_EVENTS_DAYS` (14) days (HTTP only) |
 | `orbit_topics` | topics seen, last payload, size, count, messages in the last minute (HTTP only) |
 | `orbit_rates` | messages per minute per login and the busiest topics; flags logins over `ORBIT_MSG_LIMIT` (HTTP only) |
 | `orbit_config` | orbit's settings from the environment, secrets only as on/off (HTTP only) |
@@ -137,10 +141,10 @@ Open `/orbit` (for example `http://localhost:8084/orbit`). Sign in once at `/_/`
 | Overview | broker `$SYS` numbers, host CPU / memory / load / disk and each container (1 h, 24 h, 7 d, 30 d), logins, ACL answers |
 | Clients | who is online and who went offline (and how the connection ended), from the broker's connect and disconnect log lines; address, username, last login, last topic checked |
 | Timings | what orbit spends its time on: calls, errors and times per HTTP route, slow function and MCP call |
-| Topics | last message on each topic, messages per minute, live; filter and pause |
+| Topics | last message on each topic, messages per minute, live; filter and pause. Retained panel: stored messages per topic root, stale or active, and clearing them by filter (preview first) |
 | Rates | messages per minute per login and the busiest topics; logins over `ORBIT_MSG_LIMIT` flagged |
-| Devices & rules | add a device (password shown once), enable/disable, remove, add/delete rules |
-| Topic check | dry run: would this login, client id and topic be allowed |
+| Users | every login with online now, client ids, logins ok / refused, connects / drops and last seen (kept in the database); a row opens its client ids and stored events. Add a device (password shown once), enable/disable, remove |
+| ACL | topic rules per login, add/delete; dry run: would this login, client id and topic be allowed |
 | Config | orbit settings (no secrets) and the Mosquitto config files, read-only |
 
 One HTML file, no build step: React 18 and htm from esm.sh, Tailwind v4 browser build from

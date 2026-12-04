@@ -47,7 +47,47 @@ type seenIn struct {
 var knownTool = map[string]bool{"orbit_telemetry": true, "orbit_list": true, "orbit_version": true, "orbit_config": true,
 	"orbit_stats": true, "acl_check": true, "orbit_clients": true, "orbit_rates": true, "orbit_topics": true,
 	"device_add": true, "device_remove": true, "user_enable": true, "wallet_add": true, "wallet_remove": true,
-	"rule_add": true, "rule_remove": true}
+	"rule_add": true, "rule_remove": true, "retained_list": true, "retained_clear": true, "user_activity": true, "client_history": true}
+
+type activityIn struct {
+	Username string `json:"username,omitempty" jsonschema:"one login: adds its client ids; empty = every login"`
+	Limit    int    `json:"limit,omitempty" jsonschema:"at most this many client ids (default 100)"`
+}
+
+type activityOut struct {
+	Users   []admin.UserView   `json:"users"`
+	Clients []admin.UserClient `json:"clients,omitempty"`
+}
+
+type historyIn struct {
+	Username string `json:"username,omitempty"`
+	ClientID string `json:"clientid,omitempty"`
+	Kind     string `json:"kind,omitempty" jsonschema:"login_ok, login_wrong, login_locked, connect or disconnect"`
+	Limit    int    `json:"limit,omitempty" jsonschema:"at most this many, newest first (default 100)"`
+}
+
+type historyOut struct {
+	Events []store.ClientEvent `json:"events"`
+}
+
+type retainedIn struct {
+	Filter string `json:"filter,omitempty" jsonschema:"MQTT filter (claude/#) or substring; empty = all"`
+	State  string `json:"state,omitempty" jsonschema:"stale, active, or empty for both"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"at most this many topics (default 100)"`
+}
+
+type retainedClearIn struct {
+	Filter string `json:"filter" jsonschema:"required: MQTT filter (claude/#) or substring"`
+	State  string `json:"state,omitempty" jsonschema:"stale (default), active, or all"`
+	DryRun *bool  `json:"dry_run,omitempty" jsonschema:"default true: list what would be cleared, clear nothing"`
+	Max    int    `json:"max,omitempty" jsonschema:"refuse when more topics match (default 1000)"`
+}
+
+type retainedClearOut struct {
+	DryRun bool     `json:"dry_run"`
+	Count  int      `json:"count"`
+	Topics []string `json:"topics"`
+}
 
 type clientsIn struct {
 	Filter string `json:"filter,omitempty" jsonschema:"substring of the client id or username; empty = all"`
@@ -189,6 +229,7 @@ func New(app core.App, hub *stats.Hub, sc Scopes) *mcp.Server {
 	}
 	if sc.ACL {
 		addRuleTools(s, app)
+		addRetainedTools(s, hub)
 	}
 
 	mcp.AddTool(s, &mcp.Tool{Name: "orbit_version",
@@ -246,6 +287,47 @@ func New(app core.App, hub *stats.Hub, sc Scopes) *mcp.Server {
 			}
 			r, err := admin.Rates(app, hub, msgLimit)
 			return nil, r, err
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "user_activity",
+		Description: "How each login behaves, from orbit's database (survives restarts): client ids used, logins ok and refused, connects, drops (ended by timeout or socket error), first and last seen, and how many of its clients are online now. With username: also that login's client ids, each with address, counts, how its last connection ended and its state now. Logins of kind unknown tried to log in but are no device or wallet."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in activityIn) (*mcp.CallToolResult, activityOut, error) {
+			users, err := admin.Users(app, hub)
+			if err != nil {
+				return nil, activityOut{}, err
+			}
+			out := activityOut{Users: users}
+			if in.Username != "" {
+				out.Users = out.Users[:0]
+				for _, u := range users {
+					if u.Name == in.Username {
+						out.Users = append(out.Users, u)
+					}
+				}
+				if out.Clients, err = admin.UserClients(app, hub, in.Username, limitOf(in.Limit)); err != nil {
+					return nil, activityOut{}, err
+				}
+			}
+			return nil, out, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "client_history",
+		Description: "The stored event log, newest first: login_ok, login_wrong, login_locked, connect (address, MQTT version) and disconnect (how it ended), each with time (unix ms), client id and username. Filter by username, clientid and kind. Kept 14 days (ORBIT_CLIENT_EVENTS_DAYS); written every 10 s."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in historyIn) (*mcp.CallToolResult, historyOut, error) {
+			ev, err := store.ClientEvents(app, in.Username, in.ClientID, in.Kind, limitOf(in.Limit))
+			if ev == nil {
+				ev = []store.ClientEvent{}
+			}
+			return nil, historyOut{ev}, err
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "retained_list",
+		Description: "Retained messages the broker stores, as orbit has seen them: stale (no live message on the topic since orbit started watching, watching_for ago) or active, counts per topic root, and the topics. Mosquitto keeps no date for a retained message. filter: an MQTT filter (claude/#) or a substring."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in retainedIn) (*mcp.CallToolResult, stats.RetainedReport, error) {
+			if hub == nil {
+				return nil, stats.RetainedReport{}, fmt.Errorf("retained messages live in the running server: use MCP over HTTP (/mcp)")
+			}
+			return nil, hub.Retained(in.Filter, in.State, limitOf(in.Limit)), nil
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "orbit_topics",
@@ -307,6 +389,33 @@ func addUserTools(s *mcp.Server, app core.App) {
 }
 
 // addRuleTools adds the tools that change topic rules (scope acl).
+// addRetainedTools adds retained_clear (scope acl: it changes what subscribers receive).
+func addRetainedTools(s *mcp.Server, hub *stats.Hub) {
+	mcp.AddTool(s, &mcp.Tool{Name: "retained_clear",
+		Description: "Remove stored retained messages under a filter by publishing an empty retained message on each (MQTT's way). state stale (default: no live message since orbit watched), active or all. dry_run defaults to true: it lists first. Refuses an empty filter, $ topics, more than max matches, and stale clearing in orbit's first 10 minutes of watching."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in retainedClearIn) (*mcp.CallToolResult, retainedClearOut, error) {
+			if hub == nil {
+				return nil, retainedClearOut{}, fmt.Errorf("use MCP over HTTP (/mcp)")
+			}
+			dry := in.DryRun == nil || *in.DryRun
+			state := in.State
+			switch state {
+			case "", "stale":
+				state = "stale"
+			case "all":
+				state = ""
+			case "active":
+			default:
+				return nil, retainedClearOut{}, fmt.Errorf("state is stale, active or all")
+			}
+			t, err := hub.ClearRetained(in.Filter, state, in.Max, dry)
+			if t == nil {
+				t = []string{}
+			}
+			return nil, retainedClearOut{dry, len(t), t}, err
+		})
+}
+
 func addRuleTools(s *mcp.Server, app core.App) {
 	mcp.AddTool(s, &mcp.Tool{Name: "rule_add", Description: "Add a topic rule. deny wins over every allow."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in ruleAddIn) (*mcp.CallToolResult, okOut, error) {

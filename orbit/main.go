@@ -99,6 +99,9 @@ func main() {
 		if err := store.EnsureMetrics(e.App); err != nil {
 			return err
 		}
+		if err := store.EnsureClients(e.App); err != nil {
+			return err
+		}
 		if err := store.EnsureMCP(e.App); err != nil {
 			return err
 		}
@@ -190,6 +193,7 @@ func main() {
 			hub.LogResources(5*time.Minute, func(f string, a ...any) { se.App.Logger().Info(fmt.Sprintf(f, a...)) })
 			keepMetrics(se.App, hub)
 		}
+		keepClients(se.App, hub)
 		pruneMCPCalls(se.App)
 		return se.Next()
 	})
@@ -631,6 +635,42 @@ func pruneMCPCalls(app core.App) {
 				app.Logger().Warn("mcp: call log prune failed", "err", err)
 			}
 			time.Sleep(time.Hour)
+		}
+	}()
+}
+
+// keepClients saves what clients did (logins, connects, disconnects) every 10 s, in one
+// transaction, and drops events older than ORBIT_CLIENT_EVENTS_DAYS (default 14).
+func keepClients(app core.App, hub *stats.Hub) {
+	days, _ := strconv.Atoi(os.Getenv("ORBIT_CLIENT_EVENTS_DAYS"))
+	if days <= 0 {
+		days = 14
+	}
+	go func() {
+		tick := time.NewTicker(10 * time.Second)
+		for n := 0; ; n++ {
+			<-tick.C
+			hist := hub.TakeHistory()
+			rows := make([]store.ClientRow, 0, len(hist.Rows))
+			for _, r := range hist.Rows {
+				rows = append(rows, store.ClientRow{ClientID: r.ClientID, Username: r.Username, First: r.First.Unix(), Last: r.Last.Unix(),
+					LoginsOK: r.LoginsOK, LoginsBad: r.LoginsBad, Connects: r.Connects, Drops: r.Drops, Addr: r.Addr, Ended: r.Ended})
+			}
+			events := make([]store.ClientEvent, 0, len(hist.Events))
+			for _, e := range hist.Events {
+				events = append(events, store.ClientEvent{T: e.T.UnixMilli(), ClientID: e.ClientID, Username: e.Username, Kind: e.Kind, Detail: e.Detail})
+			}
+			done := telemetry.Time("clients.save")
+			err := store.SaveClients(app, rows, events)
+			done()
+			if err != nil {
+				app.Logger().Warn("client history: save failed", "err", err, "rows", len(rows), "events", len(events))
+			}
+			if n%360 == 0 {
+				if err := store.PruneClientEvents(app, time.Duration(days)*24*time.Hour); err != nil {
+					app.Logger().Warn("client history: prune failed", "err", err)
+				}
+			}
 		}
 	}()
 }

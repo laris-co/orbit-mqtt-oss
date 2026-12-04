@@ -92,6 +92,8 @@ function usePoll(fn, ms, deps = []) {
 }
 const ago = (t) => { if (!t) return "–"; const s = Math.max(0, Math.round((Date.now() - new Date(t)) / 1000)); return s < 60 ? s + " s ago" : s < 3600 ? Math.round(s / 60) + " min ago" : Math.round(s / 3600) + " h ago"; };
 const bytes = (v) => { if (v === undefined || v === null || v === "" || isNaN(+v)) return "–"; let n = +v, i = 0; const u = ["B", "KB", "MB", "GB", "TB"]; while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; } return (i ? n.toFixed(1) : n) + " " + u[i]; };
+// A topic breaks only after a "/" (and inside a level only when one level alone is too wide).
+const Topic = ({ t }) => html`<span class="[overflow-wrap:anywhere] font-mono">${String(t).split("/").map((p, i) => i ? html`/<wbr />${p}` : p)}</span>`;
 const num = (v) => (v === undefined || v === null || v === "" ? "–" : isNaN(+v) ? v : (+v).toLocaleString());
 
 // ── pieces ──────────────────────────────────────────────────────────────────────────────────
@@ -247,24 +249,27 @@ function Overview() {
   </div>`;
 }
 
-// ── Devices ─────────────────────────────────────────────────────────────────────────────────
-function Devices() {
-  const [list, err, reload] = usePoll(() => api("/list"), 0);
+// ── Users and ACL ─────────────────────────────────────────────────────────────────────────────────
+// ── Users: every login, what it did (data.db), who is online, and managing them ────────────
+const when = (sec) => (sec ? ago(sec * 1000) : "never");
+function Users() {
+  const [list, err, reload] = usePoll(() => api("/users"), 5000);
   const [name, setName] = useState(""); const [note, setNote] = useState(""); const [su, setSu] = useState(false);
   const [shown, setShown] = useState(null); const [msg, setMsg] = useState(null); const [busy, setBusy] = useState(false);
+  const [open, setOpen] = useState(""); const [q, setQ] = useState("");
   const act = (fn) => async (...a) => { try { setMsg(null); await fn(...a); await reload(); } catch (e) { setMsg(e); } };
   const add = act(async (ev) => { ev.preventDefault(); setBusy(true); try { const r = await api("/devices", { method: "POST", body: { username: name.trim(), note, superuser: su } }); setShown(r); setName(""); setNote(""); setSu(false); } finally { setBusy(false); } });
   const toggle = act((e) => api("/enable", { method: "POST", body: { name: e.name, enabled: e.disabled } }));
   const remove = act((e) => confirm(`Remove ${e.name} and its rules?`) && api("/devices/" + encodeURIComponent(e.name), { method: "DELETE" }));
-  const delRule = act((id) => api("/rules/" + id, { method: "DELETE" }));
-  if (err) return html`<${Err} e=${err} />`;
+  if (err && !list) return html`<${Err} e=${err} />`;
+  const rows = (list || []).filter((u) => !q || u.name.includes(q) || (u.note || "").includes(q));
   return html`<div class="space-y-6">
-    <${Panel} title="Add a device" note="Orbit makes the password and keeps only its hash.">
+    <${Panel} title="Add a user" note="A device login. Orbit makes the password and keeps only its hash.">
       <form onSubmit=${add} class="flex flex-wrap items-center gap-2">
         <${Input} aria-label="username" placeholder="username, e.g. sensor1" value=${name} onInput=${(e) => setName(e.target.value)} required class="w-56" />
         <${Input} aria-label="note" placeholder="note: who owns it, what it is" value=${note} onInput=${(e) => setNote(e.target.value)} class="min-w-48 flex-1" />
         <label for="su" class="flex items-center gap-2 text-sm text-ink-2"><input id="su" type="checkbox" checked=${su} onChange=${(e) => setSu(e.target.checked)} /> superuser</label>
-        <${Btn} type="submit" disabled=${busy}>${busy ? "Adding…" : "Add device"}</${Btn}>
+        <${Btn} type="submit" disabled=${busy}>${busy ? "Adding…" : "Add user"}</${Btn}>
       </form>
       ${shown && html`<div class="mt-4 rounded-md border border-ok p-4">
         <p class="text-sm text-ok">Password for <b class="font-mono">${shown.username}</b>. Copy it now: it is shown once.</p>
@@ -274,8 +279,97 @@ function Devices() {
       </div>`}
       <div class="mt-3"><${Err} e=${msg} /></div>
     <//>
-    ${list === null ? html`<${Loading} />` : list.length === 0 ? html`<p class="text-sm text-ink-3">No devices yet. Add one above.</p>` :
-      list.map((e) => html`<${Entry} key=${e.kind + e.name} e=${e} onToggle=${() => toggle(e)} onRemove=${() => remove(e)} onDelRule=${delRule} reload=${reload} setMsg=${setMsg} />`)}
+    <${Panel} title="Users" note="Counts are kept in orbit's database since it first saw the login. Online is live. Click a row for its client ids and events."
+      right=${html`<${Input} aria-label="filter users" placeholder="filter" value=${q} onInput=${(e) => setQ(e.target.value)} class="w-48 font-mono" />`}>
+      <${Stale} e=${err} />
+      ${!list ? html`<${Loading} />` : rows.length === 0 ? html`<p class="text-sm text-ink-3">No users yet. Add one above.</p>` : html`
+      <div class="overflow-x-auto"><table class="w-full min-w-[900px] text-sm">
+        <thead><tr class="border-b border-line"><${Th}>user</${Th}><${Th}>status</${Th}><${Th} right>online</${Th}><${Th} right>client ids</${Th}><${Th} right>logins ok / refused</${Th}><${Th} right>connects / drops</${Th}><${Th} right>rules</${Th}><${Th} right>last seen</${Th}><${Th} right><span class="sr-only">actions</span></${Th}></tr></thead>
+        <tbody>${rows.map((u) => html`
+          <tr key=${u.name} class=${"border-b border-line align-top " + (open === u.name ? "bg-raise" : "")}>
+            <td class="min-w-44 px-3 py-2"><button type="button" aria-expanded=${open === u.name} onClick=${() => setOpen(open === u.name ? "" : u.name)} class="text-left">
+              <span class="break-all font-mono text-ink underline decoration-line underline-offset-4 hover:decoration-accent">${u.name}</span></button>
+              ${u.note && html`<div class="mt-0.5 max-w-64 text-xs text-ink-3">${u.note}</div>`}</td>
+            <td class="px-3 py-2"><div class="flex flex-wrap gap-1"><${Tag}>${u.kind}</${Tag}>
+              ${u.superuser && html`<${Tag} tone="accent">superuser</${Tag}>`}
+              ${u.kind !== "unknown" && (u.disabled ? html`<${Tag} tone="bad">disabled</${Tag}>` : html`<${Tag} tone="ok">enabled</${Tag}>`)}</div></td>
+            <td class=${"px-3 py-2 text-right font-mono tabular-nums " + (u.online ? "font-semibold text-ok" : "text-ink-3")}>${num(u.online)}</td>
+            <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${num(u.clientids)}</td>
+            <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${num(u.logins_ok)} / <span class=${u.logins_bad ? "text-bad" : ""}>${num(u.logins_bad)}</span></td>
+            <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${num(u.connects)} / <span class=${u.drops ? "text-accent" : ""}>${num(u.drops)}</span></td>
+            <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${u.kind === "unknown" ? "–" : html`<a href="#acl" class="underline decoration-line underline-offset-4 hover:decoration-accent">${u.superuser ? "all" : num(u.rules)}</a>`}</td>
+            <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${when(u.last)}</td>
+            <td class="whitespace-nowrap px-3 py-2 text-right">${u.kind !== "unknown" && html`<span class="inline-flex gap-2">
+              <${Btn} kind="ghost" onClick=${() => toggle(u)}>${u.disabled ? "Enable" : "Disable"}</${Btn}>
+              <${Btn} kind="danger" onClick=${() => remove(u)}>Remove</${Btn}></span>`}</td></tr>
+          ${open === u.name && html`<tr key=${u.name + ":detail"} class="border-b border-line"><td colspan="9" class="bg-raise px-3 pb-4"><${UserDetail} user=${u.name} /></td></tr>`}`)}</tbody>
+      </table></div>`}
+    <//>
+  </div>`;
+}
+
+const KIND = { login_ok: ["login ok", "ok"], login_wrong: ["wrong password", "bad"], login_locked: ["locked", "bad"], login_refused: ["refused", "bad"], connect: ["connect", "plain"], disconnect: ["disconnect", "plain"] };
+function UserDetail({ user }) {
+  const [cid, setCid] = useState("");
+  const [c, e1] = usePoll(() => api("/users/clients?limit=200&user=" + encodeURIComponent(user)), 5000, [user]);
+  const [ev, e2] = usePoll(() => api("/client-events?limit=100&user=" + encodeURIComponent(user) + "&clientid=" + encodeURIComponent(cid)), 5000, [user, cid]);
+  const st = (x) => x.state === "online" ? html`<${Tag} tone="ok">online</${Tag}>` : x.state === "offline" ? html`<${Tag} tone="bad">offline</${Tag}>` : html`<${Tag}>not known</${Tag}>`;
+  return html`<div class="grid gap-4 pt-3 2xl:grid-cols-2">
+    <div class="min-w-0"><h4 class="mb-2 text-sm font-semibold text-ink">Client ids${c ? " · " + c.length : ""}</h4>
+      <${Stale} e=${e1} />
+      ${!c ? html`<${Loading} />` : c.length === 0 ? html`<p class="text-sm text-ink-3">This login has not been used since orbit started keeping history.</p>` : html`
+      <div class="max-h-96 overflow-auto rounded-md border border-line bg-panel"><table class="w-full text-sm">
+        <thead><tr class="border-b border-line"><${Th}>client id</${Th}><${Th}>now</${Th}><${Th} right>ok / refused</${Th}><${Th} right>connects / drops</${Th}><${Th} right>last</${Th}></tr></thead>
+        <tbody>${c.map((x) => html`<tr key=${x.clientid} class=${"border-b border-line align-top last:border-0 " + (cid === x.clientid ? "bg-raise" : "")}>
+          <td class="min-w-48 px-3 py-2"><button type="button" aria-pressed=${cid === x.clientid} onClick=${() => setCid(cid === x.clientid ? "" : x.clientid)} class="break-all text-left font-mono text-ink underline decoration-line underline-offset-4 hover:decoration-accent">${x.clientid || "(empty)"}</button>
+            ${x.addr && html`<div class="mt-0.5 font-mono text-xs text-ink-3">${x.addr}</div>`}${x.ended && html`<div class="mt-0.5 text-xs text-ink-3">last ended: ${x.ended}</div>`}</td>
+          <td class="px-3 py-2">${st(x)}</td>
+          <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${num(x.logins_ok)} / ${num(x.logins_bad)}</td>
+          <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${num(x.connects)} / ${num(x.drops)}</td>
+          <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${when(x.last)}</td></tr>`)}</tbody>
+      </table></div>`}</div>
+    <div class="min-w-0"><h4 class="mb-2 text-sm font-semibold text-ink">Events${cid ? html` of <span class="font-mono">${cid}</span>` : ""}</h4>
+      <${Stale} e=${e2} />
+      ${!ev ? html`<${Loading} />` : ev.events.length === 0 ? html`<p class="text-sm text-ink-3">No events stored yet. They are written every 10 s and kept 14 days.</p>` : html`
+      <div class="max-h-96 overflow-auto rounded-md border border-line bg-panel"><table class="w-full text-sm">
+        <thead><tr class="border-b border-line"><${Th}>when</${Th}><${Th}>what</${Th}><${Th}>client id</${Th}><${Th}>detail</${Th}></tr></thead>
+        <tbody>${ev.events.map((x, i) => html`<tr key=${x.t + ":" + i} class="border-b border-line align-top last:border-0">
+          <td class="whitespace-nowrap px-3 py-2 text-ink-3" title=${new Date(x.t).toLocaleString()}>${ago(x.t)}</td>
+          <td class="whitespace-nowrap px-3 py-2"><${Tag} tone=${(KIND[x.kind] || [0, "plain"])[1]}>${(KIND[x.kind] || [x.kind])[0]}</${Tag}></td>
+          <td class="min-w-40 break-all px-3 py-2 font-mono text-xs text-ink-2">${x.clientid}</td>
+          <td class="px-3 py-2 text-xs text-ink-3">${x.kind.startsWith("login") ? "" : x.detail}</td></tr>`)}</tbody>
+      </table></div>`}</div>
+  </div>`;
+}
+
+// ── ACL: topic rules per login, and a dry run of what the broker decides ───────────────────
+function Acl() {
+  const [list, err, reload] = usePoll(() => api("/list"), 0);
+  const [msg, setMsg] = useState(null); const [q, setQ] = useState("");
+  const [who, setWho] = useState("*"); const [pattern, setPattern] = useState(""); const [access, setAccess] = useState("readwrite");
+  const act = (fn) => async (...a) => { try { setMsg(null); await fn(...a); await reload(); } catch (e) { setMsg(e); } };
+  const delRule = act((id) => api("/rules/" + id, { method: "DELETE" }));
+  const add = act(async (ev) => { ev.preventDefault(); await api("/rules", { method: "POST", body: { who: who.trim(), pattern, access } }); setPattern(""); });
+  if (err) return html`<${Err} e=${err} />`;
+  const rows = (list || []).filter((e) => !q || e.name.includes(q) || e.rules.some((r) => r.pattern.includes(q)));
+  const total = (list || []).reduce((n, e) => n + e.rules.length, 0);
+  return html`<div class="space-y-6">
+    <${Panel} title="Add a rule" note="deny wins over every allow. %u is the username, %c the client id; + is one level, # the rest. * is every login.">
+      <form onSubmit=${add} class="flex flex-wrap items-center gap-2">
+        <${Input} aria-label="who" list="acl-who" placeholder="username, 0x wallet, or *" value=${who} onInput=${(e) => setWho(e.target.value)} required class="w-56 font-mono" />
+        <datalist id="acl-who"><option value="*"></option>${(list || []).filter((e) => e.kind !== "everyone").map((e) => html`<option key=${e.name} value=${e.name}></option>`)}</datalist>
+        <${Select} label="access" value=${access} onChange=${(x) => setAccess(x.target.value)} options=${["read", "write", "readwrite", "deny"]} />
+        <${Input} aria-label="topic filter" value=${pattern} onInput=${(x) => setPattern(x.target.value)} placeholder="topic filter, e.g. acme/%u/#" class="min-w-48 flex-1 font-mono" required />
+        <${Btn} type="submit">Add rule</${Btn}>
+      </form>
+      <div class="mt-3"><${Err} e=${msg} /></div>
+    <//>
+    <${Check} />
+    <${Panel} title="Rules" note=${list ? `${total} rules for ${list.length} names. The broker reads them from a file orbit writes within 2 s of a change; an answer it already gave stays cached up to 60 s.` : ""}
+      right=${html`<${Input} aria-label="filter rules" placeholder="user or topic" value=${q} onInput=${(e) => setQ(e.target.value)} class="w-48 font-mono" />`}>
+      ${list === null ? html`<${Loading} />` : rows.length === 0 ? html`<p class="text-sm text-ink-3">No rules match.</p>` : html`<div class="space-y-4">
+        ${rows.map((e) => html`<${Entry} key=${e.kind + e.name} e=${e} onDelRule=${delRule} reload=${reload} setMsg=${setMsg} />`)}</div>`}
+    <//>
   </div>`;
 }
 
@@ -285,7 +379,7 @@ function CopyBtn({ text }) {
   return html`<${Btn} kind="ghost" onClick=${copy} aria-live="polite">${st || "Copy"}</${Btn}>`;
 }
 
-function Entry({ e, onToggle, onRemove, onDelRule, reload, setMsg }) {
+function Entry({ e, onDelRule, reload, setMsg }) {
   const [pattern, setPattern] = useState(e.kind === "everyone" ? "" : "acme/%u/#");
   const [access, setAccess] = useState("readwrite");
   const login = e.kind === "device" || e.kind === "wallet"; // "everyone" and "no login" have only rules
@@ -298,15 +392,13 @@ function Entry({ e, onToggle, onRemove, onDelRule, reload, setMsg }) {
       ${e.kind === "no login" && html`<span class="min-w-0 text-sm text-ink-3">rules for a name with no device or wallet: they match nobody until one is added</span>`}
       ${login && (e.disabled ? html`<${Tag} tone="bad">disabled</${Tag}>` : html`<${Tag} tone="ok">enabled</${Tag}>`)}
       ${e.note && html`<span class="min-w-0 truncate text-sm text-ink-3">${e.note}</span>`}
-      ${login && html`<span class="ml-auto flex gap-2">
-        <${Btn} kind="ghost" onClick=${onToggle}>${e.disabled ? "Enable" : "Disable"}</${Btn}>
-        <${Btn} kind="danger" onClick=${onRemove}>Remove</${Btn}></span>`}
+      ${e.superuser && html`<span class="min-w-0 text-sm text-ink-3">passes every rule, deny included</span>`}
     </header>
     <div class="px-5 py-3">
       <table class="w-full text-sm"><tbody>
         ${e.rules.map((r) => html`<tr key=${r.id} class="border-b border-line last:border-0">
           <td class="w-28 py-2"><span class=${"font-medium " + (r.access === "deny" ? "text-bad" : "text-accent")}>${r.access}</span></td>
-          <td class="break-all py-2 font-mono text-ink">${r.pattern}</td>
+          <td class="py-2 text-ink"><${Topic} t=${r.pattern} /></td>
           <td class="py-2 text-right"><button class="rounded px-2 py-1 text-sm text-ink-3 hover:text-bad" onClick=${() => onDelRule(r.id)} aria-label=${"delete rule " + r.pattern}>Delete</button></td></tr>`)}
         ${e.rules.length === 0 && html`<tr><td class="py-2 text-ink-3" colspan="3">No rules: this login can use no topic.</td></tr>`}
       </tbody></table>
@@ -346,7 +438,7 @@ function Clients() {
         <td class="break-all px-3 py-2 font-mono text-ink-2">${c.username || html`<span class="text-ink-3">–</span>`}</td>
         <td class="px-3 py-2 font-mono text-xs text-ink-2">${c.addr ? html`${c.addr}<div class="mt-1 font-sans text-ink-3">MQTT ${c.mqtt || "?"} · keepalive ${c.keepalive} s</div>` : html`<span class="text-ink-3">–</span>`}</td>
         <td class="px-3 py-2">${c.login ? html`<${Tag} tone=${tone(c.login)}>${c.login}</${Tag}><span class="ml-2 font-mono text-xs tabular-nums text-ink-3">${num(c.logins)} / ${num(c.denied)}</span>` : html`<span class="text-ink-3">–</span>`}</td>
-        <td class="px-3 py-2">${c.last_topic ? html`<span class=${"mr-2 text-xs font-medium " + (c.last_allowed ? "text-ok" : "text-bad")}>${c.last_access} ${c.last_allowed ? "allowed" : "denied"}</span><span class="break-all font-mono text-ink-2">${c.last_topic}</span>` : html`<span class="text-ink-3">–</span>`}</td>
+        <td class="px-3 py-2">${c.last_topic ? html`<span class=${"mr-2 text-xs font-medium " + (c.last_allowed ? "text-ok" : "text-bad")}>${c.last_access} ${c.last_allowed ? "allowed" : "denied"}</span><span class="text-ink-2"><${Topic} t=${c.last_topic} /></span>` : html`<span class="text-ink-3">–</span>`}</td>
         <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${ago(c.last)}</td></tr>`)}</tbody>
     </table></div>`}`}
   <//>`;
@@ -403,7 +495,7 @@ function Rates() {
       <div class="overflow-x-auto"><table class="w-full min-w-[560px] text-sm">
         <thead><tr class="border-b border-line"><${Th}>topic</${Th}><${Th} right>messages / min</${Th}><${Th} right>last size</${Th}><${Th} right>last</${Th}></tr></thead>
         <tbody>${d.topics.map((t) => html`<tr key=${t.topic} class="border-b border-line last:border-0">
-          <td class="break-all px-3 py-2 font-mono text-ink">${t.topic}</td>
+          <td class="px-3 py-2 text-ink"><${Topic} t=${t.topic} /></td>
           <td class="px-3 py-2 text-right font-mono tabular-nums text-ink">${num(t.per_min)}</td>
           <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${t.bytes} B</td>
           <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${ago(t.last)}</td></tr>`)}</tbody>
@@ -443,22 +535,67 @@ function Topics() {
   const [paused, setPaused] = useState(false);
   const [d, err] = usePoll(() => api("/topics?limit=300&q=" + encodeURIComponent(q)), paused ? 0 : 2000, [q, paused]);
   if (err && !d) return html`<${Err} e=${err} />`;
-  return html`<${Panel} title="Topics" note="Last message on each topic, every 2 s."
+  const stateTag = (t) => t.state === "stale" ? html` <${Tag} tone="bad">retained · stale</${Tag}>` : t.state === "active" ? html` <${Tag} tone="ok">retained · active</${Tag}>` : "";
+  return html`<div class="space-y-6"><${Panel} title="Topics" note="Last message on each topic, every 2 s."
     right=${html`<${Input} aria-label="filter topics" placeholder="filter" value=${q} onInput=${(e) => setQ(e.target.value)} class="w-48 font-mono" />
       <${Btn} kind="ghost" onClick=${() => setPaused(!paused)}>${paused ? "Resume" : "Pause"}</${Btn}>`}>
     <${Stale} e=${err} />
     ${!d ? html`<${Loading} />` : !d.watching ? html`<p class="text-sm text-accent">Not watching topics. Set ORBIT_BROKER and leave ORBIT_WATCH_TOPICS unset.</p>` : html`
-    <p class="mb-3 text-sm text-ink-3">${d.total} topics · ${num(d.messages_seen)} messages since start · showing ${d.topics.length}${paused ? " · paused" : ""}</p>
+    <p class="mb-3 text-sm text-ink-3">${num(d.total)} topics · ${num(d.messages_seen)} messages since start · showing ${d.topics.length}${paused ? " · paused" : ""}</p>
     <div class="overflow-x-auto"><table class="w-full min-w-[640px] text-sm">
-      <thead><tr class="border-b border-line"><${Th}>topic</${Th}><${Th}>payload</${Th}><${Th} right>bytes</${Th}><${Th} right>count</${Th}><${Th} right>/ min</${Th}><${Th} right>last</${Th}></tr></thead>
+      <thead><tr class="border-b border-line"><${Th}>topic</${Th}><${Th}>payload</${Th}><${Th} right>bytes</${Th}><${Th} right>live</${Th}><${Th} right>/ min</${Th}><${Th} right>last</${Th}></tr></thead>
       <tbody>${d.topics.map((t) => html`<tr key=${t.topic} class="border-b border-line align-top last:border-0">
-        <td class="break-all px-3 py-2 font-mono text-ink">${t.topic}${t.retained && html` <${Tag} tone="accent">retained</${Tag}>`}</td>
+        <td class="px-3 py-2 text-ink"><${Topic} t=${t.topic} />${stateTag(t)}</td>
         <td class="min-w-48 px-3 py-2"><${Kv} text=${t.payload} /></td>
         <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${t.bytes}</td>
-        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${num(t.count)}</td>
+        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${num(t.live)}</td>
         <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${num(t.per_min)}</td>
-        <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${ago(t.last)}</td></tr>`)}</tbody>
+        <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${ago(t.last_live || t.last)}</td></tr>`)}</tbody>
     </table></div>`}
+  <//><${Retained} /></div>`;
+}
+
+// ── Retained: what the broker stores, which of it is stale, and clearing it ─────────────────
+function Retained() {
+  const [f, setF] = useState("");
+  const [state, setState] = useState("stale");
+  const [d, err, reload] = usePoll(() => api("/retained?limit=300&state=" + state + "&q=" + encodeURIComponent(f)), 10000, [f, state]);
+  const [msg, setMsg] = useState(null); const [busy, setBusy] = useState(false);
+  const clear = async (dry) => {
+    setMsg(null); setBusy(true);
+    try {
+      const r = await api("/retained/clear", { method: "POST", body: { filter: f, state, dry_run: dry, max: 5000 } });
+      if (dry) {
+        if (r.topics.length && confirm(`Clear ${r.topics.length} ${state || "stored"} retained messages under "${f}"?\n\n${r.topics.slice(0, 15).join("\n")}${r.topics.length > 15 ? "\n…" : ""}\n\nSubscribers get one empty message on each topic. This cannot be undone.`)) await clear(false);
+        else if (!r.topics.length) setMsg("Nothing matches.");
+      } else { setMsg(`Cleared ${r.topics.length}.`); await reload(); }
+    } catch (e) { setMsg(e); } finally { setBusy(false); }
+  };
+  if (err && !d) return html`<${Err} e=${err} />`;
+  return html`<${Panel} title="Retained" note=${d ? `Mosquitto keeps no date for a retained message. Stale = stored, and no live message on the topic in the ${d.watching_for || "–"} orbit has watched.` : ""}
+    right=${html`<div class="flex flex-wrap items-center gap-2">
+      <div class="flex gap-1" role="group" aria-label="retained state">${[["stale", "stale"], ["active", "active"], ["", "all"]].map(([k, label]) => html`
+        <button key=${k} type="button" aria-pressed=${state === k} onClick=${() => setState(k)}
+          class=${"rounded border px-2.5 py-1 text-sm " + (state === k ? "border-accent font-semibold text-accent" : "border-line text-ink-2 hover:text-ink")}>${label}</button>`)}</div>
+      <${Input} aria-label="retained filter" placeholder="claude/# or text" value=${f} onInput=${(e) => setF(e.target.value)} class="w-48 font-mono" />
+      <${Btn} kind="ghost" disabled=${busy || !f.trim()} onClick=${() => clear(true)}>Clear ${state || "all"}…</${Btn}></div>`}>
+    <${Stale} e=${err} />
+    ${msg && html`<p class="mb-3 text-sm ${msg instanceof Error ? "text-bad" : "text-ink-2"}">${String(msg.message || msg)}</p>`}
+    ${!d ? html`<${Loading} />` : !d.watching ? html`<p class="text-sm text-accent">Not watching topics.</p>` : html`
+    <p class="mb-3 text-sm text-ink-3"><span class="font-semibold text-ink">${num(d.stored)}</span> stored · <span class="text-bad">${num(d.stale)} stale</span> · <span class="text-ok">${num(d.active)} active</span> · ${num(d.bytes)} bytes${f ? " under " + f : ""}</p>
+    <div class="mb-4 flex flex-wrap gap-2">${d.roots.slice(0, 24).map((r) => html`
+      <button key=${r.root} type="button" onClick=${() => setF(r.root + "/#")} class="rounded border border-line px-2 py-1 text-left text-xs hover:border-accent">
+        <span class="font-mono text-ink">${r.root}/#</span> <span class="text-ink-3">${num(r.stored)}</span>${r.stale ? html` <span class="text-bad">${num(r.stale)} stale</span>` : ""}</button>`)}</div>
+    ${d.topics.length === 0 ? html`<p class="text-sm text-ink-3">None.</p>` : html`
+    <div class="overflow-x-auto"><table class="w-full min-w-[640px] text-sm">
+      <thead><tr class="border-b border-line"><${Th}>topic</${Th}><${Th}>stored payload</${Th}><${Th} right>bytes</${Th}><${Th} right>live since watch</${Th}><${Th} right>last live</${Th}></tr></thead>
+      <tbody>${d.topics.map((t) => html`<tr key=${t.topic} class="border-b border-line align-top last:border-0">
+        <td class="px-3 py-2 text-ink"><${Topic} t=${t.topic} /></td>
+        <td class="min-w-48 px-3 py-2"><${Kv} text=${t.payload} /></td>
+        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${t.bytes}</td>
+        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${num(t.live)}</td>
+        <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${t.last_live ? ago(t.last_live) : "never"}</td></tr>`)}</tbody>
+    </table></div>`}`}
   <//>`;
 }
 
@@ -580,9 +717,10 @@ function Config() {
 // ── shell: side rail on wide screens, a tab row on phones; one column for every view ────────
 const TABS = [
   ["overview", "Overview", Overview], ["clients", "Clients", Clients], ["topics", "Topics", Topics], ["rates", "Rates", Rates], ["timings", "Timings", Timings],
-  ["devices", "Devices & rules", Devices], ["check", "Topic check", Check], ["mcp", "MCP", Mcp], ["config", "Config", Config],
+  ["users", "Users", Users], ["acl", "ACL", Acl], ["mcp", "MCP", Mcp], ["config", "Config", Config],
 ];
-const pick = () => (TABS.some(([k]) => k === location.hash.slice(1)) ? location.hash.slice(1) : "overview");
+const OLD = { devices: "users", check: "acl" }; // tabs that were renamed: old links still land
+const pick = () => { const h = OLD[location.hash.slice(1)] || location.hash.slice(1); return TABS.some(([k]) => k === h) ? h : "overview"; };
 function App() {
   const [tab, setTab] = useState(pick);
   const [ver, setVer] = useState("");

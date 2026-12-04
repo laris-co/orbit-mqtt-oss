@@ -53,13 +53,18 @@ type Hub struct {
 	sys       map[string]string
 	sysAt     time.Time
 	connected atomic.Bool
+	mqc       mqtt.Client // orbit's own login on the broker: reads $SYS and #, clears retained
+	watchAt   time.Time   // when the # subscription last started: "stale" means since then
 
 	// WatchTopics: also subscribe to # and keep the last message of each topic, for the web UI.
 	// Every message is then delivered to orbit too: turn it off on a very busy broker.
-	WatchTopics bool
-	topics      map[string]*Topic
-	clients     map[string]*Client
-	online      map[string]*Client // by client id: connected now, per the broker's log
+	WatchTopics   bool
+	topics        map[string]*Topic
+	clients       map[string]*Client
+	online        map[string]*Client     // by client id: connected now, per the broker's log
+	pending       map[string]*HistoryRow // client history not yet saved
+	events        []HistoryEvent
+	eventsDropped int64
 
 	// CPU and memory fed by the optional telegraf service on orbit/metrics/#.
 	res     map[string]*usageHist
@@ -70,16 +75,24 @@ type Hub struct {
 
 // Topic is the last message seen on one topic.
 type Topic struct {
-	Topic    string    `json:"topic"`
-	Payload  string    `json:"payload"` // at most 256 bytes, then "…"
-	Bytes    int       `json:"bytes"`
-	QoS      byte      `json:"qos"`
-	Retained bool      `json:"retained"`
-	Count    int64     `json:"count"`
-	PerMin   int64     `json:"per_min"` // messages in the last full minute
-	Last     time.Time `json:"last"`
+	Topic    string `json:"topic"`
+	Payload  string `json:"payload"` // at most 256 bytes, then "…"
+	Bytes    int    `json:"bytes"`
+	QoS      byte   `json:"qos"`
+	Retained bool   `json:"retained"` // the last message came as the broker's stored copy
+	Count    int64  `json:"count"`
+	// Stored: the broker holds a retained message here, as far as orbit has seen. MQTT 3.1.1 flags
+	// a message as retained only when it was stored before orbit subscribed, so a stored message
+	// that no live message has followed since orbit started watching is "stale".
+	Stored   bool       `json:"stored"`
+	Live     int64      `json:"live"`                // messages since orbit subscribed (not stored copies)
+	LastLive *time.Time `json:"last_live,omitempty"` // the newest of them
+	State    string     `json:"state"`               // active, stale (stored, no live message), or live (nothing stored)
+	PerMin   int64      `json:"per_min"`             // messages in the last full minute
+	Last     time.Time  `json:"last"`
 
 	min, inMin int64 // the minute being counted, and its count so far
+	clearing   bool  // orbit sent an empty retained message here
 }
 
 // count adds one message at now and keeps PerMin as the last full minute's count.
@@ -107,7 +120,7 @@ func (t Topic) rate(now time.Time) int64 {
 	return 0
 }
 
-const maxTopics = 5000
+const maxTopics = 50000 // a busy broker keeps 20,000+ retained topics
 
 func (h *Hub) seeTopic(m mqtt.Message) {
 	h.msgs.Add(1)
@@ -129,7 +142,26 @@ func (h *Hub) seeTopic(m mqtt.Message) {
 	now := time.Now()
 	t.Payload, t.Bytes, t.QoS, t.Retained, t.Last = text, len(p), m.Qos(), m.Retained(), now
 	t.Count++
-	t.count(now)
+	if m.Retained() {
+		t.Stored = len(p) > 0 // an empty retained message removes the stored one
+	} else {
+		t.Live++
+		t.LastLive = &now
+		t.count(now)
+		if len(p) == 0 && t.Stored && t.clearing { // our own clear coming back
+			t.Stored, t.clearing = false, false
+		}
+	}
+}
+
+func (t *Topic) state() string {
+	switch {
+	case t.Stored && t.Live == 0:
+		return "stale"
+	case t.Stored:
+		return "active"
+	}
+	return "live"
 }
 
 // Topics returns the topics seen, newest first, filtered by a substring, at most limit.
@@ -140,6 +172,7 @@ func (h *Hub) Topics(filter string, limit int) (out []Topic, total int, seen int
 		if filter == "" || strings.Contains(t.Topic, filter) {
 			c := *t
 			c.PerMin = t.rate(now)
+			c.State = t.state()
 			out = append(out, c)
 		}
 	}
@@ -188,6 +221,12 @@ func (h *Hub) WatchBroker(url string, id Identity, logf func(string, ...any)) {
 			})
 			c.Subscribe(MetricsTopic, 0, func(_ mqtt.Client, m mqtt.Message) { h.seeMetric(m.Payload()) })
 			if h.WatchTopics {
+				h.mu.Lock()
+				h.watchAt = time.Now()
+				for _, t := range h.topics { // the broker sends every stored message again
+					t.Stored, t.Live, t.LastLive = false, 0, nil
+				}
+				h.mu.Unlock()
 				c.Subscribe("#", 0, func(_ mqtt.Client, m mqtt.Message) { h.seeTopic(m) })
 			}
 		}).
@@ -195,7 +234,8 @@ func (h *Hub) WatchBroker(url string, id Identity, logf func(string, ...any)) {
 			h.connected.Store(false)
 			logf("stats: lost the broker: %v", err)
 		})
-	mqtt.NewClient(opts).Connect() // with ConnectRetry this returns at once and keeps trying
+	h.mqc = mqtt.NewClient(opts)
+	h.mqc.Connect() // with ConnectRetry this returns at once and keeps trying
 }
 
 // Snapshot is what orbit_stats and GET /api/orbit/stats return.

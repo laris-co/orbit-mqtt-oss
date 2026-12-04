@@ -9,6 +9,11 @@
 //	DELETE /api/orbit/rules/{id}
 //	POST   /api/orbit/check                 {username, password?, clientid?, topic, access} -> login + topic
 //	GET    /api/orbit/topics?q=&limit=      last message per topic (when topic watching is on)
+//	GET    /api/orbit/users                 every login with its stored behaviour and who is online now
+//	GET    /api/orbit/users/clients?user=   the client ids one login used
+//	GET    /api/orbit/client-events?user=&clientid=&kind=   login, connect and disconnect events
+//	GET    /api/orbit/retained?q=&state=    stored retained messages: stale (no live message since orbit watched) or active
+//	POST   /api/orbit/retained/clear       {filter, state, dry_run, max}: empty retained message on each
 //	GET    /api/orbit/telemetry             calls, errors and times per HTTP route and slow function
 //	GET    /api/orbit/clients?q=&state=&limit=   client ids seen: online or offline, user, last login, last topic
 //	GET    /api/orbit/resources?range=      CPU and memory per container and host; history 1h (memory), 24h, 7d, 30d (data.db)
@@ -242,6 +247,66 @@ func Routes(se *core.ServeEvent, hub *stats.Hub, settings Settings) {
 			out["history"] = hub.History()
 		}
 		return e.JSON(200, out)
+	})
+
+	// users with what they did: the stored history (data.db) plus who is connected now
+	g.GET("/users", func(e *core.RequestEvent) error {
+		out, err := Users(app, hub)
+		if err != nil {
+			return e.BadRequestError(err.Error(), nil)
+		}
+		return e.JSON(200, out)
+	})
+	g.GET("/users/clients", func(e *core.RequestEvent) error {
+		q := e.Request.URL.Query()
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		out, err := UserClients(app, hub, q.Get("user"), limit)
+		if err != nil {
+			return e.BadRequestError(err.Error(), nil)
+		}
+		return e.JSON(200, out)
+	})
+	g.GET("/client-events", func(e *core.RequestEvent) error {
+		q := e.Request.URL.Query()
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		ev, err := store.ClientEvents(app, q.Get("user"), q.Get("clientid"), q.Get("kind"), limit)
+		if err != nil {
+			return e.BadRequestError(err.Error(), nil)
+		}
+		if ev == nil {
+			ev = []store.ClientEvent{}
+		}
+		return e.JSON(200, map[string]any{"events": ev})
+	})
+
+	g.GET("/retained", func(e *core.RequestEvent) error {
+		limit, _ := strconv.Atoi(e.Request.URL.Query().Get("limit"))
+		if limit <= 0 || limit > 5000 {
+			limit = 300
+		}
+		return e.JSON(200, hub.Retained(e.Request.URL.Query().Get("q"), e.Request.URL.Query().Get("state"), limit))
+	})
+	g.POST("/retained/clear", func(e *core.RequestEvent) error {
+		var in struct {
+			Filter string `json:"filter"`
+			State  string `json:"state"`
+			DryRun bool   `json:"dry_run"`
+			Max    int    `json:"max"`
+		}
+		if err := e.BindBody(&in); err != nil {
+			return e.BadRequestError("body", err)
+		}
+		t, err := hub.ClearRetained(in.Filter, in.State, in.Max, in.DryRun)
+		if err != nil {
+			return e.BadRequestError(err.Error(), nil)
+		}
+		if t == nil {
+			t = []string{}
+		}
+		if !in.DryRun {
+			e.App.Logger().Info("retained cleared", "filter", in.Filter, "state", in.State, "count", len(t))
+		}
+		return e.JSON(200, map[string]any{"topics": t, "dry_run": in.DryRun})
 	})
 
 	// what orbit spends its time on: every HTTP route and the slow functions, since it started
