@@ -62,6 +62,10 @@ bench:
 # every check, fastest first
 all: test e2e smoke bridge keepalive
 
+# CalVer v{yy}.{m}.{d}[-alpha.{HMM}] (Bangkok): check by default; --apply writes orbit/internal/version/VERSION, --stable, --beta
+calver *args:
+    ./scripts/calver.sh {{args}}
+
 # ── build ────────────────────────────────────────────────────────────────────
 
 # orbit and orbit-load binaries into orbit/bin

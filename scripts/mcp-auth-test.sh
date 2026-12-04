@@ -25,10 +25,13 @@ check "401 names resource metadata"      "resource_metadata=" "$H"
 N=probe-$RANDOM
 RO=$(api POST /mcp/tokens "{\"name\":\"$N-read\",\"scopes\":[]}" | j 'd["token"]')
 RW=$(api POST /mcp/tokens "{\"name\":\"$N-rules\",\"scopes\":[\"acl\"]}" | j 'd["token"]')
-check "read token: 7 read tools"         "7" "$(tools "$RO")"
-check "acl token: 9 tools"               "9" "$(tools "$RW")"
+check "read token: 8 read tools"         "8" "$(tools "$RO")"
+check "acl token: 10 tools"              "10" "$(tools "$RW")"
 check "read token: no device_add"        'unknown tool' "$(call "$RO" device_add '{"username":"x1"}')"
 check "read token: acl_check no password" '"isError":true' "$(call "$RO" acl_check '{"username":"x","password":"secret-pw","topic":"a","access":"write"}')"
+check "read token: orbit_version"        '"version":"' "$(call "$RO" orbit_version '{}')"
+check "public /version"                  '"name":"orbit"' "$(curl -s "$BASE/version")"
+check "/api/orbit/about needs admin"     "401" "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/orbit/about")"
 check "read token: orbit_config"         '"wrong_logins_per_minute"' "$(call "$RO" orbit_config '{}')"
 check "acl token: rule_add"              '"ok":true' "$(call "$RW" rule_add "{\"who\":\"$N\",\"pattern\":\"p/#\",\"access\":\"read\"}")"
 api POST /mcp/tokens/enable "{\"name\":\"$N-read\",\"enabled\":false}" >/dev/null
@@ -39,6 +42,10 @@ PRM=$(curl -s "$BASE/.well-known/oauth-protected-resource")
 check "protected-resource metadata"      '"authorization_servers"' "$PRM"
 ASM=$(curl -s "$BASE/.well-known/oauth-authorization-server")
 check "authorization-server metadata"    '"S256"' "$ASM"
+# the metadata must name the address it is served from (ORBIT_PUBLIC_URL); a placeholder there breaks
+# claude.ai quietly: it reads the metadata, then never registers. ISSUER overrides (localhost vs 127.0.0.1).
+check "issuer is this server"            "\"issuer\":\"${ISSUER:-$BASE}\"" "$ASM"
+check "resource is this /mcp"            "\"resource\":\"${ISSUER:-$BASE}/mcp\"" "$PRM"
 CB=http://localhost:9/callback
 CID=$(curl -s -X POST "$BASE/oauth/register" -H 'content-type: application/json' \
   -d "{\"client_name\":\"probe $N\",\"redirect_uris\":[\"$CB\"],\"token_endpoint_auth_method\":\"none\"}" | j 'd.get("client_id","")')
@@ -58,13 +65,13 @@ TOK=$(curl -s -X POST "$BASE/oauth/token" -d grant_type=authorization_code -d co
 AT=$(echo "$TOK" | j 'd.get("access_token","")'); RT=$(echo "$TOK" | j 'd.get("refresh_token","")')
 check "code exchange"                    '"expires_in":3600' "$TOK"
 check "code works once"                  'invalid_grant' "$(curl -s -X POST "$BASE/oauth/token" -d grant_type=authorization_code -d code="$CODE" -d client_id="$CID" -d redirect_uri="$CB" -d code_verifier="$VER")"
-check "oauth users token: 12 tools"      "12" "$(tools "$AT")"
+check "oauth users token: 13 tools"      "13" "$(tools "$AT")"
 NEW=$(curl -s -X POST "$BASE/oauth/token" -d grant_type=refresh_token -d refresh_token="$RT" -d client_id="$CID")
 AT2=$(echo "$NEW" | j 'd.get("access_token","")')
 check "refresh"                          '"refresh_token":"orbr_' "$NEW"
 check "old access token dead"            "401" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/mcp" -H "Authorization: Bearer $AT" -d '{}')"
 check "old refresh token dead"           'invalid_grant' "$(curl -s -X POST "$BASE/oauth/token" -d grant_type=refresh_token -d refresh_token="$RT" -d client_id="$CID")"
-check "new access token works"           "12" "$(tools "$AT2")"
+check "new access token works"           "13" "$(tools "$AT2")"
 GRANT=$(api GET /mcp/tokens | j "[t['name'] for t in d if t.get('client')=='$CID'][0]")
 check "grant listed as oauth"            "probe $N" "$GRANT"
 

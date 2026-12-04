@@ -3,7 +3,10 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /orbit .
+# no .git in the build context: the commit and build time come in as build args (orbit version, /api/orbit/about)
+ARG COMMIT=""
+ARG BUILT=""
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X github.com/laris-co/orbit-mqtt-oss/orbit/internal/version.Commit=${COMMIT} -X github.com/laris-co/orbit-mqtt-oss/orbit/internal/version.Built=${BUILT}" -o /orbit .
 
 FROM alpine:3.22
 RUN apk add --no-cache ca-certificates && adduser -D -u 10001 orbit && mkdir /pb_data && chown orbit /pb_data

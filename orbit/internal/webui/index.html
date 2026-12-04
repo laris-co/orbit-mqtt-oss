@@ -495,8 +495,16 @@ function Mcp() {
 // ── Config ──────────────────────────────────────────────────────────────────────────────────
 function Config() {
   const [c, err] = usePoll(() => api("/config"), 0);
+  const [ab] = usePoll(() => api("/about"), 60000);
   if (err) return html`<${Err} e=${err} />`;
   if (!c) return html`<${Loading} />`;
+  const about = ab ? [
+    ["version", "v" + ab.version],
+    ["commit", ab.commit],
+    ["built", ab.built || "–"],
+    ["runtime", ab.go + " · PocketBase " + (ab.pocketbase || "?")],
+    ["running since", new Date(ab.started).toLocaleString() + " (" + ago(Date.now() - ab.uptime_s * 1000) + ")"],
+  ] : [];
   const o = c.orbit;
   const rows = [
     ["login methods", "password" + (o.web3 ? " + web3 wallet" : " (web3 off)")],
@@ -511,6 +519,11 @@ function Config() {
     ["message limit (flag only)", o.msg_limit_per_min ? o.msg_limit_per_min.toLocaleString() + " per minute per login" : "not set"],
   ];
   return html`<div class="space-y-6">
+    <${Panel} title="About" note="Which Orbit is running. Also at /version (public: name and version only) and the orbit_version MCP tool.">
+      <table class="w-full text-sm"><tbody>
+        ${about.map(([k, v]) => html`<tr key=${k} class="border-b border-line last:border-0"><th scope="row" class="w-64 py-2 pr-4 text-left font-normal text-ink-3">${k}</th><td class="break-all py-2 font-mono text-ink">${v}</td></tr>`)}
+      </tbody></table>
+    <//>
     <${Panel} title="Orbit settings" note="From the environment at start. Secrets show only as on or off.">
       <table class="w-full text-sm"><tbody>
         ${rows.map(([k, v]) => html`<tr key=${k} class="border-b border-line last:border-0"><th scope="row" class="w-64 py-2 pr-4 text-left font-normal text-ink-3">${k}</th><td class="break-all py-2 font-mono text-ink">${v}</td></tr>`)}
@@ -532,6 +545,8 @@ const TABS = [
 const pick = () => (TABS.some(([k]) => k === location.hash.slice(1)) ? location.hash.slice(1) : "overview");
 function App() {
   const [tab, setTab] = useState(pick);
+  const [ver, setVer] = useState("");
+  useEffect(() => { fetch("/version").then((r) => r.json()).then((v) => setVer(v.version)).catch(() => {}); }, []);
   useEffect(() => { const f = () => setTab(pick()); addEventListener("hashchange", f); return () => removeEventListener("hashchange", f); }, []);
   // phones: the tab row scrolls sideways; bring the current one into view
   useEffect(() => { requestAnimationFrame(() => {
@@ -556,7 +571,8 @@ function App() {
           class=${"flex items-center gap-2.5 whitespace-nowrap rounded-md border px-3 py-2 text-sm transition-colors duration-150 " + (tab === k ? "border-line bg-raise font-semibold text-ink" : "border-transparent text-ink-2 hover:bg-raise hover:text-ink")}>
           <span aria-hidden="true" class=${"h-1.5 w-1.5 shrink-0 rounded-full " + (tab === k ? "bg-accent" : "bg-transparent")}></span>${l}</a>`)}
       </nav>
-      <a href="/_/" class="mt-auto hidden px-5 py-4 text-sm text-ink-3 hover:text-ink lg:flex lg:items-center lg:gap-1.5">PocketBase admin <svg aria-hidden="true" viewBox="0 0 16 16" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h7v7M13 3 4 12" /></svg></a>
+      <a href="/_/" class="mt-auto hidden px-5 pt-4 pb-1 text-sm text-ink-3 hover:text-ink lg:flex lg:items-center lg:gap-1.5">PocketBase admin <svg aria-hidden="true" viewBox="0 0 16 16" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h7v7M13 3 4 12" /></svg></a>
+      ${ver && html`<a href="#config" title="About this Orbit (Config)" class="hidden px-5 pb-4 font-mono text-xs text-ink-3 hover:text-ink lg:block">v${ver}</a>`}
     </aside>
     <main class="min-w-0 px-4 py-6 sm:px-8 lg:py-8">
       <div class="mx-auto max-w-6xl">

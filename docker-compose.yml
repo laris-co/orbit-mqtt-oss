@@ -37,7 +37,9 @@ services:
 
   orbit:
     image: ghcr.io/laris-co/orbit-mqtt-oss/orbit:${ORBIT_TAG:-latest}   # prebuilt; `docker compose build` makes it from ./orbit
-    build: ./orbit
+    build:
+      context: ./orbit
+      args: { COMMIT: "${ORBIT_COMMIT:-}", BUILT: "${ORBIT_BUILT:-}" }   # orbit version / About
     restart: unless-stopped
     environment:
       ORBIT_AUTH_LOG: ${ORBIT_AUTH_LOG:-0}

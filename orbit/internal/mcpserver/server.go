@@ -30,11 +30,9 @@ import (
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/admin"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/stats"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/store"
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/version"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/web3"
 )
-
-// Version is reported to MCP clients.
-var Version = "dev"
 
 type empty struct{}
 
@@ -140,7 +138,7 @@ var Settings any
 // password only with the users scope (otherwise a read token could test passwords).
 func New(app core.App, hub *stats.Hub, sc Scopes) *mcp.Server {
 	msgLimit, _ := strconv.ParseInt(os.Getenv("ORBIT_MSG_LIMIT"), 10, 64)
-	s := mcp.NewServer(&mcp.Implementation{Name: "orbit", Version: Version}, nil)
+	s := mcp.NewServer(&mcp.Implementation{Name: "orbit", Version: version.String()}, nil)
 
 	mcp.AddTool(s, &mcp.Tool{Name: "orbit_list", Description: "List devices, wallets and their topic rules."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, listOut, error) {
@@ -154,6 +152,12 @@ func New(app core.App, hub *stats.Hub, sc Scopes) *mcp.Server {
 	if sc.ACL {
 		addRuleTools(s, app)
 	}
+
+	mcp.AddTool(s, &mcp.Tool{Name: "orbit_version",
+		Description: "Which Orbit is running: CalVer version, git commit, build time, Go and PocketBase versions, start time and uptime."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, version.Info, error) {
+			return nil, version.Get(), nil
+		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "orbit_config",
 		Description: "Orbit's settings as read from the environment at start (secrets only as on/off). Read-only: settings change by editing .env and restarting."},

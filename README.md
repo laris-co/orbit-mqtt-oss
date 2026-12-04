@@ -96,7 +96,7 @@ session, every POST stands alone, plain JSON answers. `orbit mcp` serves the sam
 
 | scope | tools |
 |---|---|
-| (every token) | `orbit_list`, `orbit_stats`, `orbit_clients`, `orbit_topics`, `orbit_rates`, `orbit_config`, `acl_check` without a password |
+| (every token) | `orbit_list`, `orbit_stats`, `orbit_clients`, `orbit_topics`, `orbit_rates`, `orbit_config`, `orbit_version`, `acl_check` without a password |
 | `users` | `device_add`, `device_remove`, `user_enable`, `wallet_add`, `wallet_remove`, `acl_check` with a password |
 | `acl` | `rule_add`, `rule_remove` |
 
@@ -122,6 +122,7 @@ session, every POST stands alone, plain JSON answers. `orbit mcp` serves the sam
 | `orbit_topics` | topics seen, last payload, size, count, messages in the last minute (HTTP only) |
 | `orbit_rates` | messages per minute per login and the busiest topics; flags logins over `ORBIT_MSG_LIMIT` (HTTP only) |
 | `orbit_config` | orbit's settings from the environment, secrets only as on/off (HTTP only) |
+| `orbit_version` | CalVer version, git commit, build time, Go and PocketBase versions, uptime |
 
 `GET /api/orbit/stats` returns the same numbers with a PocketBase superuser token.
 
@@ -247,6 +248,28 @@ Measured on a test deploy with `mosquitto_pub`/`mosquitto_sub` round trips:
 
 Clients behind Cloudflare should use a keepalive of 60 s or less. `max_keepalive` (600) is broker-wide, so
 it is not lowered for them: a v3.1.1 device asking for more than the maximum is refused outright.
+
+## Version
+
+Orbit uses CalVer: `v{yy}.{m}.{d}` for a stable cut, `v{yy}.{m}.{d}-alpha.{HMM}` in between (Bangkok
+time; HMM = hour × 100 + minute, so 09:37 is `937`). The version lives in
+`orbit/internal/version/VERSION`; the binary embeds it and the image workflow tags images with it.
+
+```
+just calver                    # current, newest tag, next target; writes nothing
+just calver --apply            # write the next alpha to VERSION (no commit, no tag)
+just calver --stable --apply   # a stable cut
+```
+
+Which Orbit is running:
+
+| Where | What |
+|---|---|
+| `GET /version` | public: `{"name":"orbit","version":"…"}` |
+| `GET /api/orbit/about` | admins: version, commit, build time, Go and PocketBase versions, uptime |
+| `orbit_version` (MCP) | the same as /about, for every token |
+| `orbit version` | the same, on the command line |
+| web UI | under the side rail, and Config, About |
 
 ## Configuration
 

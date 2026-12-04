@@ -64,7 +64,7 @@ func serveLogged(app core.App, h http.Handler, who string, w http.ResponseWriter
 		return // handshake noise; tools/list and tools/call are what matter
 	}
 	c := store.MCPCall{T: start.UnixMilli(), Token: who, IP: clientIP(r), Method: req.Method, Status: rec.status,
-		ToolError: bytes.Contains(rec.head.Bytes(), []byte(`"isError":true`)), MS: time.Since(start).Milliseconds()}
+		ToolError: failed(rec.head.Bytes()), MS: time.Since(start).Milliseconds()}
 	if req.Method == "tools/call" {
 		c.Tool = req.Params.Name
 		c.Args = maskArgs(req.Params.Arguments)
@@ -72,6 +72,13 @@ func serveLogged(app core.App, h http.Handler, who string, w http.ResponseWriter
 	if err := store.LogMCPCall(app, c); err != nil {
 		app.Logger().Warn("mcp: call log failed", "err", err)
 	}
+}
+
+// failed: the tool said isError, or the call itself got a JSON-RPC error (unknown tool, a tool
+// outside the token's scopes, unknown method). Text inside a result is escaped JSON, so a literal
+// "error":{ there can only be the JSON-RPC error member.
+func failed(head []byte) bool {
+	return bytes.Contains(head, []byte(`"isError":true`)) || bytes.Contains(head, []byte(`"error":{`))
 }
 
 // logRefused records a call without a valid token (no token name, status 401).

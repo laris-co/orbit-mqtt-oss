@@ -38,6 +38,7 @@ import (
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/ratelimit"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/stats"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/store"
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/version"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/web3"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/webui"
 )
@@ -151,6 +152,14 @@ func main() {
 		admin.Routes(se, hub, settings)
 		mcpserver.Settings = settings
 		webui.Routes(se)
+		// /version is public (name and version only, for monitors and the installer); the full build
+		// details are for admins (/api/orbit/about) and MCP tokens (orbit_version).
+		se.Router.GET("/version", func(e *core.RequestEvent) error {
+			return e.JSON(200, map[string]string{"name": "orbit", "version": version.String()})
+		})
+		se.Router.GET("/api/orbit/about", func(e *core.RequestEvent) error {
+			return e.JSON(200, version.Get())
+		}).Bind(apis.RequireSuperuserAuth())
 		// ORBIT_BROKER=tcp://broker:1883 turns on traffic numbers; empty = off.
 		if url := brokerURL; url != "" {
 			hub.WatchBroker(url, sys, func(f string, a ...any) { se.App.Logger().Warn(fmt.Sprintf(f, a...)) })
@@ -161,7 +170,7 @@ func main() {
 		return se.Next()
 	})
 
-	app.RootCmd.AddCommand(deviceCmd(app), walletCmd(app), ruleCmd(app), listCmd(app), proofCmd(), mcpCmd(app))
+	app.RootCmd.AddCommand(deviceCmd(app), walletCmd(app), ruleCmd(app), listCmd(app), proofCmd(), mcpCmd(app), versionCmd())
 
 	if err := app.Start(); err != nil {
 		log.Fatal(err)
@@ -414,6 +423,17 @@ func mcpCmd(app *pocketbase.PocketBase) *cobra.Command {
 		Short: "serve the admin as MCP tools on stdin/stdout",
 		RunE: func(c *cobra.Command, args []string) error {
 			return mcpserver.RunStdio(c.Context(), app)
+		},
+	}
+}
+
+// versionCmd prints the build, same as orbit_version.
+func versionCmd() *cobra.Command {
+	return &cobra.Command{
+		Use: "version", Short: "print the Orbit version, commit and build",
+		Run: func(c *cobra.Command, args []string) {
+			i := version.Get()
+			fmt.Printf("orbit %s\ncommit %s\nbuilt %s\n%s · pocketbase %s\n", i.Version, i.Commit, i.Built, i.Go, i.PocketBase)
 		},
 	}
 }
