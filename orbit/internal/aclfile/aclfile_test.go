@@ -96,21 +96,21 @@ func orbitSays(logins []Login, rules []Rule, user, client, topic string, acc int
 }
 
 var (
-	logins = []Login{{Name: "nat"}, {Name: "dustboy"}, {Name: "root", Superuser: true}, {Name: "perclient"},
+	logins = []Login{{Name: "shared"}, {Name: "sensor"}, {Name: "root", Superuser: true}, {Name: "perclient"},
 		{Name: "0xabcdef0123456789abcdef0123456789abcdef01"}, {Name: "bad name"}, {Name: "norules"}}
 	rules = []Rule{
-		{"nat", "#", acl.ReadWrite}, {"nat", "homeassistant/#", acl.Deny}, {"nat", "esphome/ping/#", acl.Deny},
-		{"dustboy", "DUSTBOY/#", acl.Write}, {"dustboy", "DUSTBOY/+/status", acl.Read}, {"dustboy", "cmd/%u/#", acl.Read},
+		{"shared", "#", acl.ReadWrite}, {"shared", "homeassistant/#", acl.Deny}, {"shared", "esphome/ping/#", acl.Deny},
+		{"sensor", "SENSORS/#", acl.Write}, {"sensor", "SENSORS/+/status", acl.Read}, {"sensor", "cmd/%u/#", acl.Read},
 		{"perclient", "dev/%c/#", acl.ReadWrite}, {"perclient", "open/#", acl.Read},
 		{"0xabcdef0123456789abcdef0123456789abcdef01", "wallet/%u/#", acl.ReadWrite},
 		{"*", "public/#", acl.Read}, {"*", "inbox/%u", acl.Write},
 		{"ghost", "ghost/#", acl.ReadWrite}, // a rule owner with no login
 	}
-	topics = []string{"a", "a/b", "DUSTBOY/x/status", "DUSTBOY/x/y/z", "DUSTBOY", "homeassistant/x", "homeassistant",
-		"esphome/ping/1", "esphome/pong", "cmd/dustboy/go", "cmd/nat/go", "dev/c1/x", "open/x", "public/x", "public",
-		"inbox/nat", "inbox/dustboy", "inbox/norules", "wallet/0xabcdef0123456789abcdef0123456789abcdef01/x",
+	topics = []string{"a", "a/b", "SENSORS/x/status", "SENSORS/x/y/z", "SENSORS", "homeassistant/x", "homeassistant",
+		"esphome/ping/1", "esphome/pong", "cmd/sensor/go", "cmd/shared/go", "dev/c1/x", "open/x", "public/x", "public",
+		"inbox/shared", "inbox/sensor", "inbox/norules", "wallet/0xabcdef0123456789abcdef0123456789abcdef01/x",
 		"ghost/x", "$SYS/broker/uptime", "$SYS", "$share/g/a/b", "$share/g/homeassistant/x", "$CONTROL/x",
-		"#", "+", "+/+", "a/#", "DUSTBOY/#", "DUSTBOY/+/status", "homeassistant/#", "public/#", "public/+", "+/x"}
+		"#", "+", "+/+", "a/#", "SENSORS/#", "SENSORS/+/status", "homeassistant/#", "public/#", "public/+", "+/x"}
 )
 
 // The file may be asked anything the broker asks. Wherever it says yes, Orbit must say yes too:
@@ -151,8 +151,8 @@ func TestFileAnswersTheBusyLogin(t *testing.T) {
 		{"#", acl.AccSubscribe, true}, {"sensors/+/status", acl.AccSubscribe, true},
 		{"homeassistant/x", acl.AccWrite, false}, {"esphome/ping/1", acl.AccRead, false}, {"$SYS/broker/uptime", acl.AccRead, false},
 	} {
-		if got := goAuthFiles(t, file, "nat", c.topic, c.acc); got != c.want {
-			t.Errorf("nat %s acc %d: file says %v, want %v", c.topic, c.acc, got, c.want)
+		if got := goAuthFiles(t, file, "shared", c.topic, c.acc); got != c.want {
+			t.Errorf("shared %s acc %d: file says %v, want %v", c.topic, c.acc, got, c.want)
 		}
 	}
 }
