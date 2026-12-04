@@ -16,7 +16,8 @@ import (
 // stored messages and leaves.
 
 // ScanLimit is the size from which a scan may itself have been cut by the broker's queue.
-// Mosquitto's default max_queued_messages, and the value in this repo's mosquitto.conf.
+// Mosquitto's default max_queued_messages. This repo's mosquitto.conf sets 10000; a broker with the
+// default cuts at about 1,190, so the warning starts at the lower number.
 const ScanLimit = 1000
 
 const (
