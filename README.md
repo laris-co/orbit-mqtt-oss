@@ -118,7 +118,7 @@ session, every POST stands alone, plain JSON answers. `orbit mcp` serves the sam
 | `rule_add` / `rule_remove` | topic rules |
 | `acl_check` | dry run: username, optional password, client id, topic, access, answered as the broker would |
 | `orbit_stats` | broker traffic, login and ACL counts, usernames locked right now, host and container CPU/memory (HTTP only) |
-| `orbit_clients` | client ids seen: online or offline (from the broker's connect and disconnect log lines), since when, address, username, last login answer, last topic checked; `state` filters (HTTP only) |
+| `orbit_clients` | client ids seen: online or offline (from the broker's connect and disconnect log lines), since when, address, username, last login answer, last topic orbit was asked about (the broker answers most from its ACL file); `state` filters (HTTP only) |
 | `orbit_telemetry` | what orbit spends its time on: calls, errors and avg / p50 / p95 / p99 / max ms per HTTP route, slow function and MCP call (HTTP only) |
 | `retained_list` | retained messages the broker stores, per topic root: stale (stored, no live message since orbit started watching) or active; `filter` and `state` narrow it (HTTP only) |
 | `retained_clear` | clear retained messages under a topic filter; `dry_run` is true unless set to false, `$` topics and an empty filter are refused (HTTP only) |
@@ -139,7 +139,7 @@ Open `/orbit` (for example `http://localhost:8084/orbit`). Sign in once at `/_/`
 | Tab | What it does |
 |---|---|
 | Overview | broker `$SYS` numbers, host CPU / memory / load / disk and each container (1 h, 24 h, 7 d, 30 d), logins, ACL answers |
-| Clients | who is online and who went offline (and how the connection ended), from the broker's connect and disconnect log lines; address, username, last login, last topic checked |
+| Clients | who is online and who went offline (and how the connection ended), from the broker's connect and disconnect log lines; address, username, last login, last topic orbit was asked about (the broker answers most from its ACL file) |
 | Timings | what orbit spends its time on: calls, errors and times per HTTP route, slow function and MCP call |
 | Topics | last message on each topic, messages per minute, live; filter and pause. Retained panel: stored messages per topic root, stale or active, and clearing them by filter (preview first) |
 | Rates | messages per minute per login and the busiest topics; logins over `ORBIT_MSG_LIMIT` flagged |
