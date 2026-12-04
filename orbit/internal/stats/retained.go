@@ -46,15 +46,24 @@ func match(filter, topic string) bool {
 }
 
 // Retained lists stored retained messages under filter, state "stale", "active" or "" (both).
-func (h *Hub) Retained(filter, state string, limit int) RetainedReport {
+// With idle > 0, only those with no live message for at least that long: counted from the last
+// live message orbit ever saw on the topic, or from when orbit first knew the topic. These times
+// are kept in the database, so idle works across restarts.
+func (h *Hub) Retained(filter, state string, idle time.Duration, limit int) RetainedReport {
 	h.mu.Lock()
 	r := RetainedReport{Watching: h.WatchTopics && h.connected.Load(), WatchSince: h.watchAt}
 	roots := map[string]*Root{}
+	now := time.Now()
 	for _, t := range h.topics {
 		if !t.Stored || !match(filter, t.Topic) {
 			continue
 		}
 		st := t.state()
+		c := *t
+		age, known := h.idle(&c, now)
+		if idle > 0 && (!known || age < idle) {
+			continue
+		}
 		r.Stored++
 		r.Bytes += t.Bytes
 		k := t.Topic
@@ -72,7 +81,6 @@ func (h *Hub) Retained(filter, state string, limit int) RetainedReport {
 			r.Active++
 		}
 		if state == "" || state == st {
-			c := *t
 			c.State = st
 			r.Topics = append(r.Topics, c)
 		}
@@ -81,7 +89,13 @@ func (h *Hub) Retained(filter, state string, limit int) RetainedReport {
 	if !r.WatchSince.IsZero() {
 		r.WatchingFor = time.Since(r.WatchSince).Round(time.Second).String()
 	}
-	sort.Slice(r.Topics, func(i, j int) bool { return r.Topics[i].Topic < r.Topics[j].Topic })
+	// idle asked: the longest silent first; otherwise by name
+	sort.Slice(r.Topics, func(i, j int) bool {
+		if idle > 0 && r.Topics[i].IdleSeconds != r.Topics[j].IdleSeconds {
+			return r.Topics[i].IdleSeconds > r.Topics[j].IdleSeconds
+		}
+		return r.Topics[i].Topic < r.Topics[j].Topic
+	})
 	if limit > 0 && len(r.Topics) > limit {
 		r.Topics = r.Topics[:limit]
 	}
@@ -109,19 +123,21 @@ const MinWatchForStale = 10 * time.Minute
 
 // ClearRetained removes the stored message of every topic under filter in state ("stale" or
 // "active"; "" = both) by publishing an empty retained message, as MQTT says. With dryRun it only
-// lists them. At most max topics; filter must not be empty.
-func (h *Hub) ClearRetained(filter, state string, max int, dryRun bool) ([]string, error) {
+// lists them. At most max topics; filter must not be empty. idle > 0 narrows to topics silent for
+// at least that long (see Retained).
+func (h *Hub) ClearRetained(filter, state string, idle time.Duration, max int, dryRun bool) ([]string, error) {
 	if strings.TrimSpace(filter) == "" {
 		return nil, errors.New("name a filter (an MQTT filter like claude/# or a substring): clearing every retained message at once is refused")
 	}
 	if strings.HasPrefix(filter, "$") {
 		return nil, errors.New("$ topics belong to the broker")
 	}
-	r := h.Retained(filter, state, 0)
+	r := h.Retained(filter, state, idle, 0)
 	if !r.Watching {
 		return nil, errors.New("orbit is not watching the broker's topics (ORBIT_BROKER, ORBIT_WATCH_TOPICS)")
 	}
-	if state != "active" && time.Since(r.WatchSince) < MinWatchForStale && !dryRun {
+	// with idle the answer comes from stored times, not from this run's watching
+	if idle < MinWatchForStale && state != "active" && time.Since(r.WatchSince) < MinWatchForStale && !dryRun {
 		return nil, errors.New("orbit has watched for " + r.WatchingFor + ": wait " + MinWatchForStale.String() + " before clearing stale messages, a quiet device needs time to show it is alive")
 	}
 	var out []string

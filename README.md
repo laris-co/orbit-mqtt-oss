@@ -120,8 +120,8 @@ session, every POST stands alone, plain JSON answers. `orbit mcp` serves the sam
 | `orbit_stats` | broker traffic, login and ACL counts, usernames locked right now, host and container CPU/memory (HTTP only) |
 | `orbit_clients` | client ids seen: online or offline (from the broker's connect and disconnect log lines), since when, address, username, last login answer, last topic orbit was asked about (the broker answers most from its ACL file); `state` filters (HTTP only) |
 | `orbit_telemetry` | what orbit spends its time on: calls, errors and avg / p50 / p95 / p99 / max ms per HTTP route, slow function and MCP call (HTTP only) |
-| `retained_list` | retained messages the broker stores, per topic root: stale (stored, no live message since orbit started watching) or active; `filter` and `state` narrow it (HTTP only) |
-| `retained_clear` | clear retained messages under a topic filter; `dry_run` is true unless set to false, `$` topics and an empty filter are refused (HTTP only) |
+| `retained_list` | retained messages the broker stores, per topic root: stale (stored, no live message since orbit started watching) or active; `filter` and `state` narrow it. Orbit keeps topic -> last live message in its database, so `idle` (`12h`, `2d`) lists only topics silent that long, also after a restart (HTTP only) |
+| `retained_clear` | clear retained messages under a topic filter; `idle` narrows to topics silent that long; `dry_run` is true unless set to false, `$` topics and an empty filter are refused (HTTP only) |
 | `user_activity` | per login: client ids, online now, logins ok and refused, connects and drops, last seen, kept in orbit's database; with `username`, that login's client ids (HTTP only) |
 | `client_history` | stored events (login ok, wrong password, locked, connect, disconnect with the reason) by username, client id or kind; kept `ORBIT_CLIENT_EVENTS_DAYS` (14) days (HTTP only) |
 | `orbit_topics` | topics seen, last payload, size, count, messages in the last minute (HTTP only) |
@@ -321,6 +321,7 @@ Which Orbit is running:
 | `ORBIT_BROKER_CONF` | `/etc/orbit/broker` | broker config files shown read-only in the web UI |
 | `ORBIT_METRICS_PASSWORD` | empty | 16+ chars = the telegraf login (`orbit-metrics`) |
 | `ORBIT_METRICS_DAYS` | 7 | days of CPU/memory history kept in data.db |
+| `ORBIT_TOPIC_SEEN_DAYS` | 90 | days a topic's last-message time is kept after its last message (at most 50,000 topics) |
 | `ORBIT_LOG_DAYS` | 3 | days of PocketBase's request log (auxiliary.db); only failed requests are logged; 0 = none |
 | `ORBIT_CLIENT_EVENTS_DAYS` | 14 | days of login / connect / disconnect events kept |
 | `ORBIT_CLIENT_EVENTS_MAX` | 200000 | and never more event rows than this (about 30 MB) |

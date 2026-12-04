@@ -103,6 +103,9 @@ func main() {
 		if err := store.EnsureClients(e.App); err != nil {
 			return err
 		}
+		if err := store.EnsureTopicSeen(e.App); err != nil {
+			return err
+		}
 		if err := store.EnsureMCP(e.App); err != nil {
 			return err
 		}
@@ -212,6 +215,7 @@ func main() {
 		space := disk.Watch(se.App.DataDir(), minFreeMB<<20, 30*time.Second)
 		hub.Storage = func() any { return space.Report() }
 		keepClients(se.App, hub, space)
+		keepTopicSeen(se.App, hub)
 		pruneMCPCalls(se.App)
 		return se.Next()
 	})
@@ -705,6 +709,56 @@ func keepClients(app core.App, hub *stats.Hub, space *disk.Watcher) {
 				if err := store.PruneClientEvents(app, time.Duration(days)*24*time.Hour, maxEvents, maxClientRows); err != nil {
 					app.Logger().Warn("client history: prune failed", "err", err)
 				}
+			}
+		}
+	}()
+}
+
+// keepTopicSeen keeps topic -> last live message in data.db (a row is rewritten at most every
+// 10 min), so "silent for 12 h" can be answered after a restart. Rows older than
+// ORBIT_TOPIC_SEEN_DAYS (default 90) and beyond 50,000 are dropped.
+func keepTopicSeen(app core.App, hub *stats.Hub) {
+	days, _ := strconv.Atoi(os.Getenv("ORBIT_TOPIC_SEEN_DAYS"))
+	if days <= 0 {
+		days = 90
+	}
+	if rows, err := store.LoadTopicSeen(app); err != nil {
+		app.Logger().Warn("topic last-seen: load failed", "err", err)
+	} else {
+		in := make([]stats.SeenRow, 0, len(rows))
+		for _, r := range rows {
+			in = append(in, stats.SeenRow{Topic: r.Topic, Known: r.Known, Last: r.Last})
+		}
+		hub.LoadSeen(in)
+	}
+	save := func(all bool) {
+		taken := hub.TakeSeen(all)
+		rows := make([]store.TopicSeen, 0, len(taken))
+		for _, r := range taken {
+			rows = append(rows, store.TopicSeen{Topic: r.Topic, Known: r.Known, Last: r.Last})
+		}
+		done := telemetry.Time("topicseen.save")
+		err := store.SaveTopicSeen(app, rows)
+		done()
+		if err != nil {
+			app.Logger().Warn("topic last-seen: save failed", "err", err, "rows", len(rows))
+		}
+	}
+	app.OnTerminate().BindFunc(func(e *core.TerminateEvent) error {
+		save(true)
+		return e.Next()
+	})
+	go func() {
+		tick := time.NewTicker(time.Minute)
+		for n := 1; ; n++ {
+			<-tick.C
+			save(false)
+			if n%1440 == 0 {
+				keep := time.Duration(days) * 24 * time.Hour
+				if err := store.PruneTopicSeen(app, keep, 50000); err != nil {
+					app.Logger().Warn("topic last-seen: prune failed", "err", err)
+				}
+				hub.ForgetSeen(time.Now().Add(-keep))
 			}
 		}
 	}()

@@ -73,12 +73,14 @@ type historyOut struct {
 type retainedIn struct {
 	Filter string `json:"filter,omitempty" jsonschema:"MQTT filter (claude/#) or substring; empty = all"`
 	State  string `json:"state,omitempty" jsonschema:"stale, active, or empty for both"`
-	Limit  int    `json:"limit,omitempty" jsonschema:"at most this many topics (default 100)"`
+	Idle   string `json:"idle,omitempty" jsonschema:"only topics with no live message for at least this long, e.g. 12h, 2d (from times orbit keeps in its database, so it works across restarts); the longest silent first"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"at most this many topics (default 100, up to 20000)"`
 }
 
 type retainedClearIn struct {
 	Filter string `json:"filter" jsonschema:"required: MQTT filter (claude/#) or substring"`
-	State  string `json:"state,omitempty" jsonschema:"stale (default), active, or all"`
+	State  string `json:"state,omitempty" jsonschema:"stale (default), active, or all; with idle the default is all"`
+	Idle   string `json:"idle,omitempty" jsonschema:"only topics with no live message for at least this long, e.g. 12h, 2d"`
 	DryRun *bool  `json:"dry_run,omitempty" jsonschema:"default true: list what would be cleared, clear nothing"`
 	Max    int    `json:"max,omitempty" jsonschema:"refuse when more topics match (default 1000)"`
 }
@@ -322,12 +324,23 @@ func New(app core.App, hub *stats.Hub, sc Scopes) *mcp.Server {
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "retained_list",
-		Description: "Retained messages the broker stores, as orbit has seen them: stale (no live message on the topic since orbit started watching, watching_for ago) or active, counts per topic root, and the topics. Mosquitto keeps no date for a retained message. filter: an MQTT filter (claude/#) or a substring."},
+		Description: "Retained messages the broker stores, as orbit has seen them: stale (no live message on the topic since orbit started watching, watching_for ago) or active, counts per topic root, and the topics. Mosquitto keeps no date for a retained message. Each topic has last_seen (the last live message orbit ever saw, kept in its database), known_since and idle_seconds; idle=12h lists only those silent that long. filter: an MQTT filter (claude/#) or a substring."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in retainedIn) (*mcp.CallToolResult, stats.RetainedReport, error) {
 			if hub == nil {
 				return nil, stats.RetainedReport{}, fmt.Errorf("retained messages live in the running server: use MCP over HTTP (/mcp)")
 			}
-			return nil, hub.Retained(in.Filter, in.State, limitOf(in.Limit)), nil
+			idle, err := stats.ParseIdle(in.Idle)
+			if err != nil {
+				return nil, stats.RetainedReport{}, fmt.Errorf("idle is a duration like 12h or 2d")
+			}
+			// a clean-up needs the whole list: up to 20,000 here, 100 by default
+			limit := in.Limit
+			if limit <= 0 {
+				limit = 100
+			} else if limit > 20000 {
+				limit = 20000
+			}
+			return nil, hub.Retained(in.Filter, in.State, idle, limit), nil
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "orbit_topics",
@@ -398,7 +411,14 @@ func addRetainedTools(s *mcp.Server, hub *stats.Hub) {
 				return nil, retainedClearOut{}, fmt.Errorf("use MCP over HTTP (/mcp)")
 			}
 			dry := in.DryRun == nil || *in.DryRun
+			idle, err := stats.ParseIdle(in.Idle)
+			if err != nil {
+				return nil, retainedClearOut{}, fmt.Errorf("idle is a duration like 12h or 2d")
+			}
 			state := in.State
+			if state == "" && idle > 0 {
+				state = "all"
+			}
 			switch state {
 			case "", "stale":
 				state = "stale"
@@ -408,7 +428,7 @@ func addRetainedTools(s *mcp.Server, hub *stats.Hub) {
 			default:
 				return nil, retainedClearOut{}, fmt.Errorf("state is stale, active or all")
 			}
-			t, err := hub.ClearRetained(in.Filter, state, in.Max, dry)
+			t, err := hub.ClearRetained(in.Filter, state, idle, in.Max, dry)
 			if t == nil {
 				t = []string{}
 			}

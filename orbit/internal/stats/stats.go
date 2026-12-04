@@ -62,6 +62,7 @@ type Hub struct {
 	// Every message is then delivered to orbit too: turn it off on a very busy broker.
 	WatchTopics   bool
 	topics        map[string]*Topic
+	seen          map[string]*seenRec // topic -> first known, last live message; saved by the server
 	clients       map[string]*Client
 	online        map[string]*Client     // by client id: connected now, per the broker's log
 	pending       map[string]*HistoryRow // client history not yet saved
@@ -90,8 +91,14 @@ type Topic struct {
 	Live     int64      `json:"live"`                // messages since orbit subscribed (not stored copies)
 	LastLive *time.Time `json:"last_live,omitempty"` // the newest of them
 	State    string     `json:"state"`               // active, stale (stored, no live message), or live (nothing stored)
-	PerMin   int64      `json:"per_min"`             // messages in the last full minute
-	Last     time.Time  `json:"last"`
+	// LastSeen is the last live message orbit ever saw here, and KnownSince when orbit first saw the
+	// topic; both are kept in the database, so they outlive a restart. IdleSeconds counts from
+	// LastSeen, or from KnownSince when no live message has come. Filled by Retained.
+	LastSeen    *time.Time `json:"last_seen,omitempty"`
+	KnownSince  *time.Time `json:"known_since,omitempty"`
+	IdleSeconds int64      `json:"idle_seconds,omitempty"`
+	PerMin      int64      `json:"per_min"` // messages in the last full minute
+	Last        time.Time  `json:"last"`
 
 	min, inMin int64 // the minute being counted, and its count so far
 	clearing   bool  // orbit sent an empty retained message here
@@ -144,6 +151,7 @@ func (h *Hub) seeTopic(m mqtt.Message) {
 	now := time.Now()
 	t.Payload, t.Bytes, t.QoS, t.Retained, t.Last = text, len(p), m.Qos(), m.Retained(), now
 	t.Count++
+	h.markSeen(m.Topic(), now, !m.Retained())
 	if m.Retained() {
 		t.Stored = len(p) > 0 // an empty retained message removes the stored one
 	} else {
@@ -200,7 +208,7 @@ func (h *Hub) Busiest(limit int) []Topic {
 
 // NewHub starts counting now.
 func NewHub(fails *ratelimit.Failures, max int) *Hub {
-	return &Hub{Start: time.Now(), Fails: fails, FailsMax: max, sys: map[string]string{}, topics: map[string]*Topic{}, clients: map[string]*Client{}, online: map[string]*Client{}, res: map[string]*usageHist{}}
+	return &Hub{Start: time.Now(), Fails: fails, FailsMax: max, sys: map[string]string{}, topics: map[string]*Topic{}, seen: map[string]*seenRec{}, clients: map[string]*Client{}, online: map[string]*Client{}, res: map[string]*usageHist{}}
 }
 
 // WatchBroker subscribes to $SYS/broker/# at url (tcp://broker:1883) and keeps reconnecting.

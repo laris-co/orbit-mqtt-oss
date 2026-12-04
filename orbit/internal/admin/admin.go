@@ -284,19 +284,28 @@ func Routes(se *core.ServeEvent, hub *stats.Hub, settings Settings) {
 		if limit <= 0 || limit > 5000 {
 			limit = 300
 		}
-		return e.JSON(200, hub.Retained(e.Request.URL.Query().Get("q"), e.Request.URL.Query().Get("state"), limit))
+		idle, err := stats.ParseIdle(e.Request.URL.Query().Get("idle"))
+		if err != nil {
+			return e.BadRequestError("idle is a duration like 12h or 2d", nil)
+		}
+		return e.JSON(200, hub.Retained(e.Request.URL.Query().Get("q"), e.Request.URL.Query().Get("state"), idle, limit))
 	})
 	g.POST("/retained/clear", func(e *core.RequestEvent) error {
 		var in struct {
 			Filter string `json:"filter"`
 			State  string `json:"state"`
+			Idle   string `json:"idle"`
 			DryRun bool   `json:"dry_run"`
 			Max    int    `json:"max"`
 		}
 		if err := e.BindBody(&in); err != nil {
 			return e.BadRequestError("body", err)
 		}
-		t, err := hub.ClearRetained(in.Filter, in.State, in.Max, in.DryRun)
+		idle, err := stats.ParseIdle(in.Idle)
+		if err != nil {
+			return e.BadRequestError("idle is a duration like 12h or 2d", nil)
+		}
+		t, err := hub.ClearRetained(in.Filter, in.State, idle, in.Max, in.DryRun)
 		if err != nil {
 			return e.BadRequestError(err.Error(), nil)
 		}
@@ -304,7 +313,7 @@ func Routes(se *core.ServeEvent, hub *stats.Hub, settings Settings) {
 			t = []string{}
 		}
 		if !in.DryRun {
-			e.App.Logger().Info("retained cleared", "filter", in.Filter, "state", in.State, "count", len(t))
+			e.App.Logger().Info("retained cleared", "filter", in.Filter, "state", in.State, "idle", in.Idle, "count", len(t))
 		}
 		return e.JSON(200, map[string]any{"topics": t, "dry_run": in.DryRun})
 	})

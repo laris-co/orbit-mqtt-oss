@@ -567,13 +567,13 @@ function Topics() {
 // ── Retained: what the broker stores, which of it is stale, and clearing it ─────────────────
 function Retained() {
   const [f, setF] = useState("");
-  const [state, setState] = useState("stale");
-  const [d, err, reload] = usePoll(() => api("/retained?limit=300&state=" + state + "&q=" + encodeURIComponent(f)), 10000, [f, state]);
+  const [state, setState] = useState("stale"); const [idle, setIdle] = useState("");
+  const [d, err, reload] = usePoll(() => api("/retained?limit=300&state=" + state + "&idle=" + idle + "&q=" + encodeURIComponent(f)), 10000, [f, state, idle]);
   const [msg, setMsg] = useState(null); const [busy, setBusy] = useState(false);
   const clear = async (dry) => {
     setMsg(null); setBusy(true);
     try {
-      const r = await api("/retained/clear", { method: "POST", body: { filter: f, state, dry_run: dry, max: 5000 } });
+      const r = await api("/retained/clear", { method: "POST", body: { filter: f, state, idle, dry_run: dry, max: 5000 } });
       if (dry) {
         if (r.topics.length && confirm(`Clear ${r.topics.length} ${state || "stored"} retained messages under "${f}"?\n\n${r.topics.slice(0, 15).join("\n")}${r.topics.length > 15 ? "\n…" : ""}\n\nSubscribers get one empty message on each topic. This cannot be undone.`)) await clear(false);
         else if (!r.topics.length) setMsg("Nothing matches.");
@@ -581,11 +581,13 @@ function Retained() {
     } catch (e) { setMsg(e); } finally { setBusy(false); }
   };
   if (err && !d) return html`<${Err} e=${err} />`;
-  return html`<${Panel} title="Retained" note=${d ? `Mosquitto keeps no date for a retained message. Stale = stored, and no live message on the topic in the ${d.watching_for || "–"} orbit has watched.` : ""}
+  return html`<${Panel} title="Retained" note=${d ? `Mosquitto keeps no date for a retained message. Stale = stored, and no live message on the topic in the ${d.watching_for || "–"} orbit has watched. Orbit keeps the time of each topic's last live message, so "silent ≥ 12 h" works across restarts.` : ""}
     right=${html`<div class="flex flex-wrap items-center gap-2">
       <div class="flex gap-1" role="group" aria-label="retained state">${[["stale", "stale"], ["active", "active"], ["", "all"]].map(([k, label]) => html`
         <button key=${k} type="button" aria-pressed=${state === k} onClick=${() => setState(k)}
           class=${"rounded border px-2.5 py-1 text-sm " + (state === k ? "border-accent font-semibold text-accent" : "border-line text-ink-2 hover:text-ink")}>${label}</button>`)}</div>
+      <select aria-label="silent for at least" value=${idle} onChange=${(e) => setIdle(e.target.value)} class="rounded border border-line bg-panel px-2 py-1 text-sm text-ink">
+        ${[["", "any age"], ["1h", "silent ≥ 1 h"], ["12h", "silent ≥ 12 h"], ["1d", "silent ≥ 1 day"], ["7d", "silent ≥ 7 days"], ["30d", "silent ≥ 30 days"]].map(([k, label]) => html`<option key=${k} value=${k}>${label}</option>`)}</select>
       <${Input} aria-label="retained filter" placeholder="claude/# or text" value=${f} onInput=${(e) => setF(e.target.value)} class="w-48 font-mono" />
       <${Btn} kind="ghost" disabled=${busy || !f.trim()} onClick=${() => clear(true)}>Clear ${state || "all"}…</${Btn}></div>`}>
     <${Stale} e=${err} />
@@ -597,13 +599,13 @@ function Retained() {
         <span class="font-mono text-ink">${r.root}/#</span> <span class="text-ink-3">${num(r.stored)}</span>${r.stale ? html` <span class="text-bad">${num(r.stale)} stale</span>` : ""}</button>`)}</div>
     ${d.topics.length === 0 ? html`<p class="text-sm text-ink-3">None.</p>` : html`
     <div class="overflow-x-auto"><table class="w-full min-w-[640px] text-sm">
-      <thead><tr class="border-b border-line"><${Th}>topic</${Th}><${Th}>stored payload</${Th}><${Th} right>bytes</${Th}><${Th} right>live since watch</${Th}><${Th} right>last live</${Th}></tr></thead>
+      <thead><tr class="border-b border-line"><${Th}>topic</${Th}><${Th}>stored payload</${Th}><${Th} right>bytes</${Th}><${Th} right>live since watch</${Th}><${Th} right>last message</${Th}></tr></thead>
       <tbody>${d.topics.map((t) => html`<tr key=${t.topic} class="border-b border-line align-top last:border-0">
         <td class="px-3 py-2 text-ink"><${Topic} t=${t.topic} /></td>
         <td class="min-w-48 px-3 py-2"><${Kv} text=${t.payload} /></td>
         <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${t.bytes}</td>
         <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${num(t.live)}</td>
-        <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${t.last_live ? ago(t.last_live) : "never"}</td></tr>`)}</tbody>
+        <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3" title=${t.last_seen ? new Date(t.last_seen).toLocaleString() : ""}>${t.last_seen ? ago(t.last_seen) : t.known_since ? "none since " + ago(t.known_since) : "–"}</td></tr>`)}</tbody>
     </table></div>`}`}
   <//>`;
 }

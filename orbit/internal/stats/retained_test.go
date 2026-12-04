@@ -36,11 +36,11 @@ func TestRetainedStaleAndActive(t *testing.T) {
 	h.seeTopic(msg{"gone/x", "v", true})
 	h.seeTopic(msg{"gone/x", "", true}) // an empty stored copy is no stored copy
 
-	r := h.Retained("", "", 0)
+	r := h.Retained("", "", 0, 0)
 	if r.Stored != 2 || r.Stale != 1 || r.Active != 1 {
 		t.Fatalf("stored %d stale %d active %d", r.Stored, r.Stale, r.Active)
 	}
-	if s := h.Retained("claude/#", "stale", 0); len(s.Topics) != 1 || s.Topics[0].Topic != "claude/m1/a" || s.Topics[0].State != "stale" {
+	if s := h.Retained("claude/#", "stale", 0, 0); len(s.Topics) != 1 || s.Topics[0].Topic != "claude/m1/a" || s.Topics[0].State != "stale" {
 		t.Fatalf("stale under claude/#: %+v", s.Topics)
 	}
 	if len(r.Roots) != 1 || r.Roots[0].Root != "claude/m1" || r.Roots[0].Stale != 1 {
@@ -50,19 +50,19 @@ func TestRetainedStaleAndActive(t *testing.T) {
 	for _, c := range []struct{ filter, want string }{
 		{"", "name a filter"}, {"$SYS/#", "$ topics"},
 	} {
-		if _, err := h.ClearRetained(c.filter, "stale", 0, true); err == nil || !strings.Contains(err.Error(), c.want) {
+		if _, err := h.ClearRetained(c.filter, "stale", 0, 0, true); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("filter %q: %v, want %q", c.filter, err, c.want)
 		}
 	}
-	got, err := h.ClearRetained("claude/#", "stale", 0, true)
+	got, err := h.ClearRetained("claude/#", "stale", 0, 0, true)
 	if err != nil || len(got) != 1 || got[0] != "claude/m1/a" {
 		t.Fatalf("dry run: %v %v", got, err)
 	}
-	if _, err := h.ClearRetained("claude/#", "", 1, true); err == nil || !strings.Contains(err.Error(), "more than max 1") {
+	if _, err := h.ClearRetained("claude/#", "", 0, 1, true); err == nil || !strings.Contains(err.Error(), "more than max 1") {
 		t.Fatalf("max: %v", err)
 	}
 	h.watchAt = time.Now()
-	if _, err := h.ClearRetained("claude/#", "stale", 0, false); err == nil || !strings.Contains(err.Error(), "wait") {
+	if _, err := h.ClearRetained("claude/#", "stale", 0, 0, false); err == nil || !strings.Contains(err.Error(), "wait") {
 		t.Fatalf("right after a restart everything looks stale; clearing must wait: %v", err)
 	}
 }
