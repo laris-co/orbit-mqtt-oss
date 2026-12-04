@@ -16,7 +16,9 @@ func TestMetricsStore(t *testing.T) {
 	if err = EnsureMetrics(app); err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now().Unix() / 60 * 60
+	// the middle of the last full hour: in the first two minutes of an hour, "now - 120" and
+	// "now - 60" fell into different hour buckets and this test failed
+	now := time.Now().Unix()/3600*3600 - 1800
 	rows := []MetricRow{
 		{"host", now - 120, 10, 1000}, {"host", now - 60, 30, 3000},
 		{"host", now - 60, 20, 2000}, // same minute again: replaced
