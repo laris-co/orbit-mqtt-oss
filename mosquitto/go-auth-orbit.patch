@@ -1,5 +1,33 @@
---- a/backends/files/files.go	2026-12-04 14:25:10
-+++ b/backends/files/files.go	2026-12-04 14:25:10
+diff -ruN a/backends/backends.go b/backends/backends.go
+--- a/backends/backends.go	2025-05-27 23:18:29
++++ b/backends/backends.go	2026-12-04 14:56:26
+@@ -520,6 +520,12 @@
+ 				return true, nil
+ 			} else if checkACLErr != nil && err == nil {
+ 				err = checkACLErr
++			} else if f, has := backend.(interface {
++				FinalNo(username, topic string, acc int32) bool
++			}); has && checkACLErr == nil && f.FinalNo(username, topic, int32(acc)) {
++				// Orbit: this backend knows the whole answer and it is no. Asking the next one
++				// (HTTP) for every refused message stalled the broker's one thread.
++				return false, err
+ 			}
+ 		}
+ 	}
+@@ -557,6 +563,10 @@
+ 			return true, nil
+ 		} else if checkACLErr != nil && err == nil {
+ 			err = checkACLErr
++		} else if f, has := backend.(interface {
++			FinalNo(username, topic string, acc int32) bool
++		}); has && checkACLErr == nil && f.FinalNo(username, topic, int32(acc)) {
++			return false, err // Orbit: as in exhaustBackendsInOrder
+ 		}
+ 	}
+ 
+diff -ruN a/backends/files/files.go b/backends/files/files.go
+--- a/backends/files/files.go	2025-05-27 23:18:29
++++ b/backends/files/files.go	2026-12-04 14:52:51
 @@ -8,6 +8,7 @@
  	"strings"
  	"sync"
@@ -95,7 +123,28 @@
  	return nil
  }
  
-@@ -374,8 +416,13 @@
+@@ -366,6 +408,20 @@
+ 	return false, nil
+ }
+ 
++// FinalNo reports whether a "no" from CheckAcl is the whole answer, so no later backend is asked.
++// Orbit: the file holds every rule of each login it names, so for a publish or a delivery on an
++// ordinary topic nothing else can say yes. Still passed on: a login the file does not name,
++// $ topics ($SYS, $share), and subscribe requests.
++func (o *Checker) FinalNo(username, topic string, acc int32) bool {
++	if !o.checkACLs || strings.HasPrefix(topic, "$") || (acc != MOSQ_ACL_READ && acc != MOSQ_ACL_WRITE) {
++		return false
++	}
++	o.Lock()
++	_, ok := o.users[username]
++	o.Unlock()
++	return ok
++}
++
+ // CheckAcl checks that the topic may be read/written by the given user/clientid.
+ func (o *Checker) CheckAcl(username, topic, clientid string, acc int32) (bool, error) {
+ 	// If there are no acls and StaticFiles is the only backend, all access is allowed.
+@@ -374,8 +430,13 @@
  		return o.staticFilesOnly, nil
  	}
  
@@ -110,7 +159,7 @@
  	// Check if the topic was explicitly denied and refuse to authorize if so.
  	if ok {
  		for _, aclRecord := range fileUser.aclRecords {
-@@ -389,7 +436,7 @@
+@@ -389,7 +450,7 @@
  		}
  	}
  
@@ -119,7 +168,7 @@
  		aclTopic := strings.Replace(aclRecord.topic, "%c", clientid, -1)
  		aclTopic = strings.Replace(aclTopic, "%u", username, -1)
  
-@@ -414,7 +461,7 @@
+@@ -414,7 +475,7 @@
  			}
  		}
  	}
@@ -128,3 +177,18 @@
  		// Replace all occurrences of %c for clientid and %u for username
  		aclTopic := strings.Replace(aclRecord.topic, "%c", clientid, -1)
  		aclTopic = strings.Replace(aclTopic, "%u", username, -1)
+diff -ruN a/backends/files.go b/backends/files.go
+--- a/backends/files.go	2025-05-27 23:18:29
++++ b/backends/files.go	2026-12-04 14:52:51
+@@ -58,6 +58,11 @@
+ 	return o.checker.CheckAcl(username, topic, clientid, acc)
+ }
+ 
++// FinalNo: see files.Checker.FinalNo.
++func (o *Files) FinalNo(username, topic string, acc int32) bool {
++	return o.checker.FinalNo(username, topic, acc)
++}
++
+ // GetName returns the backend's name
+ func (o *Files) GetName() string {
+ 	return "Files"

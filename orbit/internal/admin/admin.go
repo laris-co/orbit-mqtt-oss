@@ -9,7 +9,8 @@
 //	DELETE /api/orbit/rules/{id}
 //	POST   /api/orbit/check                 {username, password?, clientid?, topic, access} -> login + topic
 //	GET    /api/orbit/topics?q=&limit=      last message per topic (when topic watching is on)
-//	GET    /api/orbit/clients?q=&limit=     client ids seen through auth: user, last login, last topic
+//	GET    /api/orbit/telemetry             calls, errors and times per HTTP route and slow function
+//	GET    /api/orbit/clients?q=&state=&limit=   client ids seen: online or offline, user, last login, last topic
 //	GET    /api/orbit/resources?range=      CPU and memory per container and host; history 1h (memory), 24h, 7d, 30d (data.db)
 //	GET    /api/orbit/rates                 messages per minute per topic and per login (ORBIT_MSG_LIMIT flags)
 //	GET    /api/orbit/config                orbit settings and the broker's config files
@@ -29,6 +30,7 @@ import (
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/acl"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/stats"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/store"
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/telemetry"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/web3"
 )
 
@@ -212,11 +214,12 @@ func Routes(se *core.ServeEvent, hub *stats.Hub, settings Settings) {
 		if limit <= 0 || limit > 1000 {
 			limit = 200
 		}
-		c, total := hub.Clients(e.Request.URL.Query().Get("q"), limit)
+		c, total := hub.Clients(e.Request.URL.Query().Get("q"), e.Request.URL.Query().Get("state"), limit)
 		if c == nil {
 			c = []stats.Client{}
 		}
-		return e.JSON(200, map[string]any{"clients": c, "total": total})
+		return e.JSON(200, map[string]any{"clients": c, "total": total, "online": hub.Online(),
+			"broker_connected": hub.Snapshot().Broker.Traffic["clients/connected"]})
 	})
 
 	// ?range=1h (default: 10 s readings, from memory), 24h (5 min averages) or 7d (30 min), from data.db
@@ -240,6 +243,9 @@ func Routes(se *core.ServeEvent, hub *stats.Hub, settings Settings) {
 		}
 		return e.JSON(200, out)
 	})
+
+	// what orbit spends its time on: every HTTP route and the slow functions, since it started
+	g.GET("/telemetry", func(e *core.RequestEvent) error { return e.JSON(200, telemetry.Snapshot()) })
 
 	g.GET("/rates", func(e *core.RequestEvent) error {
 		r, err := Rates(app, hub, settings.MsgLimit)

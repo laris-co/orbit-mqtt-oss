@@ -6,9 +6,12 @@
 // broker with hundreds of messages a second and thousands of topics then spends all its time
 // asking, stops reading sockets, and its clients time out.
 //
-// The file is a fast path, never the authority. go-auth asks the files backend first; a "no"
-// there (deny line, no matching line, user not in the file) goes on to Orbit over HTTP, which
-// decides as before. So the file must only ever say yes where Orbit would say yes:
+// go-auth asks the files backend first. For a login the file names, on an ordinary topic, the
+// file's answer to a publish or a delivery is the whole answer, yes or no (go-auth-orbit.patch,
+// FinalNo): a refused message must not cost an HTTP call either, or devices that keep publishing
+// on a denied topic stall the broker just the same. Everything else goes on to Orbit over HTTP:
+// a login not in the file, a $ topic, a subscribe request. So for the logins it names the file
+// must say exactly what Orbit says (aclfile_test.go checks both directions):
 //
 //   - one section per login that is switched on (device or wallet); rules for `*` are copied
 //     into every section, with %u filled in. No `pattern` lines: those would also apply to

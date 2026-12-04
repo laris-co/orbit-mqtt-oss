@@ -9,8 +9,7 @@
 # TLS: put kong (or a proxy) in front on 443 with your certificate; see deploy/tls-example.
 services:
   kong:
-    image: ghcr.io/laris-co/orbit-mqtt-oss/kong:${ORBIT_TAG:-latest}
-    build: ./kong          # kong:3.9 + kong/kong.yml
+    image: kong:3.9.3        # the official image; Orbit's routes are mounted (kong/kong.yml)
     restart: unless-stopped
     depends_on: [broker, orbit]
     environment:
@@ -23,6 +22,8 @@ services:
       KONG_PROXY_ERROR_LOG: /dev/stderr
     ports:
       - "${ORBIT_HTTP_PORT:-8084}:8000"   # admin /_/, API /api, MCP /mcp
+    volumes:
+      - ./kong/kong.yml:/kong/kong.yml:ro
 
   broker:
     image: ghcr.io/laris-co/orbit-mqtt-oss/broker:${ORBIT_TAG:-latest}
@@ -68,8 +69,7 @@ services:
   # UI and MCP orbit_stats. Reads the Docker socket (read-only mount, but the socket itself can
   # drive Docker), so it is off unless asked for:  docker compose --profile metrics up -d
   telegraf:
-    image: ghcr.io/laris-co/orbit-mqtt-oss/telegraf:${ORBIT_TAG:-latest}   # prebuilt; `docker compose build` makes it from ./telegraf
-    build: ./telegraf
+    image: telegraf:1.32.2   # the official image; the config is mounted (telegraf/telegraf.conf)
     profiles: ["metrics"]
     restart: unless-stopped
     user: "telegraf:${DOCKER_GID:-0}"            # the socket's group: stat -c %g /var/run/docker.sock
@@ -82,6 +82,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - /:/hostfs:ro                                # the host's CPU, memory, load and disk
+      - ./telegraf/telegraf.conf:/etc/telegraf/telegraf.conf:ro
     depends_on: [broker]
 
 volumes:

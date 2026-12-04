@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/pocketbase/pocketbase/core"
@@ -30,6 +31,7 @@ import (
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/admin"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/stats"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/store"
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/telemetry"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/version"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/web3"
 )
@@ -41,9 +43,22 @@ type seenIn struct {
 	Limit  int    `json:"limit,omitempty" jsonschema:"at most this many, newest first (default 100)"`
 }
 
+// knownTool keeps telemetry names to the tools that exist: a caller cannot invent names.
+var knownTool = map[string]bool{"orbit_telemetry": true, "orbit_list": true, "orbit_version": true, "orbit_config": true,
+	"orbit_stats": true, "acl_check": true, "orbit_clients": true, "orbit_rates": true, "orbit_topics": true,
+	"device_add": true, "device_remove": true, "user_enable": true, "wallet_add": true, "wallet_remove": true,
+	"rule_add": true, "rule_remove": true}
+
+type clientsIn struct {
+	Filter string `json:"filter,omitempty" jsonschema:"substring of the client id or username; empty = all"`
+	State  string `json:"state,omitempty" jsonschema:"online, offline or unknown; empty = all"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"at most this many, newest first (default 100)"`
+}
+
 type clientsOut struct {
 	Clients []stats.Client `json:"clients"`
 	Total   int            `json:"total"`
+	Online  int            `json:"online"` // connected now, as far as orbit has seen
 }
 
 type topicsOut struct {
@@ -139,6 +154,29 @@ var Settings any
 func New(app core.App, hub *stats.Hub, sc Scopes) *mcp.Server {
 	msgLimit, _ := strconv.ParseInt(os.Getenv("ORBIT_MSG_LIMIT"), 10, 64)
 	s := mcp.NewServer(&mcp.Implementation{Name: "orbit", Version: version.String()}, nil)
+	// time every MCP call: "mcp tools/call orbit_stats", "mcp tools/list"
+	s.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			t0 := time.Now()
+			res, err := next(ctx, method, req)
+			name := "mcp " + method
+			if p, ok := req.GetParams().(*mcp.CallToolParamsRaw); ok && p != nil && knownTool[p.Name] {
+				name += " " + p.Name
+			}
+			failed := err != nil
+			if r, ok := res.(*mcp.CallToolResult); ok && r != nil && r.IsError {
+				failed = true
+			}
+			telemetry.Record(name, time.Since(t0), failed)
+			return res, err
+		}
+	})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "orbit_telemetry",
+		Description: "What orbit spends its time on since it started: per HTTP route (\"http POST /goauth/acl\" is the broker asking about a topic), slow function (login.password, acl.rules, aclfile.write) and MCP call: count, errors, calls in the last minute, avg / p50 / p95 / p99 / max milliseconds. Most total time first."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, telemetry.Report, error) {
+			return nil, telemetry.Snapshot(), nil
+		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "orbit_list", Description: "List devices, wallets and their topic rules."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, listOut, error) {
@@ -188,16 +226,16 @@ func New(app core.App, hub *stats.Hub, sc Scopes) *mcp.Server {
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "orbit_clients",
-		Description: "MQTT client ids seen since orbit started, newest first: username, last login answer (ok/wrong/locked), login and denied counts, last topic checked and its answer. Seen through auth, not a live connection list."},
-		func(ctx context.Context, _ *mcp.CallToolRequest, in seenIn) (*mcp.CallToolResult, clientsOut, error) {
+		Description: "MQTT client ids seen since orbit started, newest first: state (online/offline, from the broker's connect and disconnect log lines; empty = connected before orbit watched), since when, address, how the last connection ended, username, last login answer, login and denied counts, last topic checked. Filter by state to list who is connected now."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in clientsIn) (*mcp.CallToolResult, clientsOut, error) {
 			if hub == nil {
 				return nil, clientsOut{}, fmt.Errorf("clients live in the running server: use MCP over HTTP (/mcp)")
 			}
-			c, total := hub.Clients(in.Filter, limitOf(in.Limit))
+			c, total := hub.Clients(in.Filter, in.State, limitOf(in.Limit))
 			if c == nil {
 				c = []stats.Client{}
 			}
-			return nil, clientsOut{c, total}, nil
+			return nil, clientsOut{c, total, hub.Online()}, nil
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "orbit_rates",

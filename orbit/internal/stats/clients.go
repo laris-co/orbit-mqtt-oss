@@ -1,18 +1,30 @@
 package stats
 
 import (
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
 
-// Client is one MQTT client id as orbit saw it through go-auth: the logins it tried and the
-// topics it was checked on. Mosquitto 2.0 does not publish a per-client list, so this is
-// "seen", not "connected now"; go-auth's 60 s cache hides repeat ACL questions.
+// Client is one MQTT client id as orbit saw it: the logins it tried and the topics it was checked
+// on (through go-auth, whose 60 s cache hides repeat questions), and whether it is connected now.
+//
+// Mosquitto 2.0 has no per-client list. "Connected now" comes from its own log instead: with
+// `log_dest topic` every connect and disconnect line is published on $SYS/broker/log/N, which orbit
+// already reads. State is empty for a client that connected before orbit started watching: orbit
+// has seen neither its connect nor its disconnect line.
 type Client struct {
 	ClientID  string    `json:"clientid"`
 	Username  string    `json:"username"`
-	Login     string    `json:"login"` // ok, wrong, locked: the last answer
+	State     string    `json:"state"`               // online, offline, or "" (not known)
+	Since     time.Time `json:"since"`               // when State last changed; zero when not known
+	Addr      string    `json:"addr,omitempty"`      // where the last connection came from
+	MQTT      string    `json:"mqtt,omitempty"`      // 3.1, 3.1.1 or 5
+	Keepalive int       `json:"keepalive,omitempty"` // seconds
+	Ended     string    `json:"ended,omitempty"`     // how the last connection ended, in the broker's words
+	Login     string    `json:"login"`               // ok, wrong, locked: the last answer
 	Logins    int64     `json:"logins"`
 	Denied    int64     `json:"denied"`
 	LastTopic string    `json:"last_topic,omitempty"`
@@ -36,6 +48,87 @@ func (h *Hub) client(clientID, user string) *Client {
 	}
 	c.Last = time.Now()
 	return c
+}
+
+var (
+	logStamp   = regexp.MustCompile(`^\d+: `)
+	logConnect = regexp.MustCompile(`^New client connected from (\S+) as (.+) \(p(\d+), c\d, k(\d+)(?:, u'(.*)')?\)\.$`)
+	// every way Mosquitto 2.0 says a connection is over; the client id may hold spaces
+	logGone = []*regexp.Regexp{
+		regexp.MustCompile(`^Client (.+) (disconnected\.|disconnected, .+|disconnected due to .+|closed its connection\.|has exceeded timeout, disconnecting\.|already connected, closing old connection\.)$`),
+		regexp.MustCompile(`^(?:Socket error on|Bad socket read/write on) client (.+?)(, disconnecting\.|: .+)$`),
+		regexp.MustCompile(`^Expiring client (.+) (due to timeout\.)$`),
+	}
+	mqttVersion = map[string]string{"1": "3.1", "2": "3.1.1", "3": "3.1", "4": "3.1.1", "5": "5"}
+)
+
+// SeeLog reads one line of the broker's log ($SYS/broker/log/N) and keeps who is connected.
+// Lines about anything else are ignored.
+func (h *Hub) SeeLog(line string) {
+	line = strings.TrimSpace(logStamp.ReplaceAllString(line, ""))
+	if m := logConnect.FindStringSubmatch(line); m != nil {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if old, ok := h.online[m[2]]; ok { // the same client id again: the broker closed the old one
+			h.end(old, "replaced by a new connection")
+		}
+		c := h.client(m[2], m[5])
+		if c == nil {
+			return
+		}
+		c.State, c.Since, c.Addr, c.MQTT, c.Ended = "online", c.Last, m[1], mqttVersion[m[3]], ""
+		c.Keepalive, _ = strconv.Atoi(m[4])
+		h.online[m[2]] = c
+		return
+	}
+	for _, re := range logGone {
+		m := re.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		why := strings.TrimSuffix(strings.TrimLeft(m[2], ",: "), ".")
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if c, ok := h.online[m[1]]; ok {
+			h.end(c, why)
+			return
+		}
+		// connected before orbit watched: the line has no username, so every login seen with
+		// this client id and not known to be online is now known to be offline
+		for _, c := range h.clients {
+			if c.ClientID == m[1] && c.State == "" {
+				h.end(c, why)
+			}
+		}
+		return
+	}
+}
+
+func (h *Hub) end(c *Client, why string) {
+	c.State, c.Since, c.Ended = "offline", time.Now(), why
+	c.Last = c.Since
+	if h.online[c.ClientID] == c {
+		delete(h.online, c.ClientID)
+	}
+}
+
+// forgetOnline is for a broker that orbit lost and found again: it may have restarted, so nobody
+// is known to be connected until the log says so.
+func (h *Hub) forgetOnline() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for id, c := range h.online {
+		c.State, c.Since = "", time.Time{}
+		delete(h.online, id)
+	}
+}
+
+// Online is how many clients orbit knows are connected now. The broker's own count
+// ($SYS clients/connected) is higher while clients that connected before orbit watched are still on.
+func (h *Hub) Online() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.online)
 }
 
 // SeeLogin records a login answer: ok, wrong or locked.
@@ -63,10 +156,18 @@ func (h *Hub) SeeACL(clientID, user, topic string, acc int, allowed bool) {
 }
 
 // Clients returns the clients seen, newest first, filtered by a substring of the client id or
-// username, at most limit.
-func (h *Hub) Clients(filter string, limit int) (out []Client, total int) {
+// username and by state ("online", "offline", "unknown"; "" = all), at most limit.
+func (h *Hub) Clients(filter, state string, limit int) (out []Client, total int) {
+	if state == "unknown" {
+		state = ""
+	} else if state == "" {
+		state = "*"
+	}
 	h.mu.Lock()
 	for _, c := range h.clients {
+		if state != "*" && c.State != state {
+			continue
+		}
 		if filter == "" || strings.Contains(c.ClientID, filter) || strings.Contains(c.Username, filter) {
 			out = append(out, *c)
 		}

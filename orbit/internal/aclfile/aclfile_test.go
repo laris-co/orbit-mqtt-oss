@@ -9,7 +9,7 @@ import (
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/acl"
 )
 
-// goAuthMatch is mosquitto-go-auth 2.1.0 backends/topics.Match, copied: the file is read by it.
+// goAuthMatch is mosquitto-go-auth 3.0.0 backends/topics.Match, copied: the file is read by it.
 func goAuthMatch(saved, given string) bool {
 	var match func(route, topic []string) bool
 	match = func(route, topic []string) bool {
@@ -136,6 +136,36 @@ func TestFileNeverAllowsMoreThanOrbit(t *testing.T) {
 	}
 	if yes < 40 {
 		t.Fatalf("the file answered yes only %d times: the fast path is not doing its job", yes)
+	}
+}
+
+// The broker stops at the file's no (go-auth-orbit.patch, FinalNo) for a login the file names, on
+// an ordinary topic, for a publish or a delivery. So there the file's no must be Orbit's no:
+// otherwise the login loses messages. Refused messages used to cost one HTTP call each.
+func TestFileNoIsOrbitNoWhereItIsFinal(t *testing.T) {
+	file, _ := Render(append([]Login{}, logins...), rules)
+	final := 0
+	for _, l := range logins {
+		if !strings.Contains(file, "\nuser "+l.Name+"\n") {
+			continue // not in the file: the broker asks Orbit
+		}
+		for _, topic := range topics {
+			if strings.HasPrefix(topic, "$") || strings.ContainsAny(topic, "+#") {
+				continue
+			}
+			for _, acc := range []int{acl.AccRead, acl.AccWrite} {
+				if goAuthFiles(t, file, l.Name, topic, acc) {
+					continue
+				}
+				final++
+				if orbitSays(logins, rules, l.Name, "c1", topic, acc) {
+					t.Errorf("file refuses for good, Orbit allows: user %q topic %q acc %d", l.Name, topic, acc)
+				}
+			}
+		}
+	}
+	if final < 40 {
+		t.Fatalf("only %d final refusals checked", final)
 	}
 }
 

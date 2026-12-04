@@ -47,6 +47,8 @@ func main() {
 	topics := flag.Int("topics", 1, "topics each client rotates over")
 	fanout := flag.Int("fanout", 1, "subscribers per username, each receiving every message")
 	keepalive := flag.Int("keepalive", 30, "MQTT keepalive in seconds")
+	refused := flag.Int("refused", 0, "with each message, also publish this many (QoS 0) on <refused-prefix>/<username>/..., a new topic every time: publishes the broker must refuse, as devices announcing on a denied topic do")
+	refusedPrefix := flag.String("refused-prefix", "refused", "topic prefix for -refused: one the logins may not write")
 	flag.Parse()
 
 	creds, err := readCreds(*credsFile)
@@ -162,6 +164,9 @@ func main() {
 					continue
 				}
 				sent.Add(1)
+				for j := 0; j < *refused; j++ {
+					cl.Publish(fmt.Sprintf("%s/%s/%d/%d/%d", *refusedPrefix, c.user, i, n, j), 0, false, "x")
+				}
 			}
 		}(i, cl)
 	}

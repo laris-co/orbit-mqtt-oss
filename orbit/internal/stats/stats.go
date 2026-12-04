@@ -59,6 +59,7 @@ type Hub struct {
 	WatchTopics bool
 	topics      map[string]*Topic
 	clients     map[string]*Client
+	online      map[string]*Client // by client id: connected now, per the broker's log
 
 	// CPU and memory fed by the optional telegraf service on orbit/metrics/#.
 	res     map[string]*usageHist
@@ -164,7 +165,7 @@ func (h *Hub) Busiest(limit int) []Topic {
 
 // NewHub starts counting now.
 func NewHub(fails *ratelimit.Failures, max int) *Hub {
-	return &Hub{Start: time.Now(), Fails: fails, FailsMax: max, sys: map[string]string{}, topics: map[string]*Topic{}, clients: map[string]*Client{}, res: map[string]*usageHist{}}
+	return &Hub{Start: time.Now(), Fails: fails, FailsMax: max, sys: map[string]string{}, topics: map[string]*Topic{}, clients: map[string]*Client{}, online: map[string]*Client{}, res: map[string]*usageHist{}}
 }
 
 // WatchBroker subscribes to $SYS/broker/# at url (tcp://broker:1883) and keeps reconnecting.
@@ -174,7 +175,12 @@ func (h *Hub) WatchBroker(url string, id Identity, logf func(string, ...any)) {
 		SetAutoReconnect(true).SetConnectRetry(true).SetConnectRetryInterval(5 * time.Second).
 		SetOnConnectHandler(func(c mqtt.Client) {
 			h.connected.Store(true)
+			h.forgetOnline()
 			c.Subscribe("$SYS/broker/#", 0, func(_ mqtt.Client, m mqtt.Message) {
+				if strings.HasPrefix(m.Topic(), "$SYS/broker/log/") { // log_dest topic: connects and disconnects
+					h.SeeLog(string(m.Payload()))
+					return
+				}
 				h.mu.Lock()
 				h.sys[strings.TrimPrefix(m.Topic(), "$SYS/broker/")] = string(m.Payload())
 				h.sysAt = time.Now()

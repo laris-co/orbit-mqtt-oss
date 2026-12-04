@@ -22,8 +22,6 @@ jobs:
         include:
           - { name: orbit,  context: orbit }
           - { name: broker, context: mosquitto }
-          - { name: kong,   context: kong }
-          - { name: telegraf, context: telegraf }
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3

@@ -41,6 +41,7 @@ import (
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/ratelimit"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/stats"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/store"
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/telemetry"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/version"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/web3"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/webui"
@@ -118,6 +119,18 @@ func main() {
 		if subMode != "" && subMode != "mosquitto" && subMode != "strict" {
 			se.App.Logger().Warn("ORBIT_SUBSCRIBE must be strict or mosquitto: using strict", "got", subMode)
 		}
+		// Time every HTTP route by its pattern ("POST /goauth/acl"); a request no route matches
+		// is "http (no route)", so a scanner cannot make new names.
+		se.Router.BindFunc(func(e *core.RequestEvent) error {
+			t0 := time.Now()
+			err := e.Next()
+			name := e.Request.Pattern
+			if name == "" {
+				name = "(no route)"
+			}
+			telemetry.Record("http "+name, time.Since(t0), err != nil)
+			return err
+		})
 		mqtt := mqttRoutes{app: se.App, verifier: verifier, log: logAuth, web3: web3On, fails: fails, gate: gate, hub: hub, sys: sys, metrics: metrics, subAll: subMode == "mosquitto"}
 		se.Router.POST("/goauth/user", mqtt.user)
 		se.Router.POST("/goauth/superuser", mqtt.superuser)
@@ -252,7 +265,10 @@ func (m mqttRoutes) user(e *core.RequestEvent) error {
 		return deny(e)
 	}
 	if m.web3 && web3.IsAddress(b.Username) {
-		if err := m.verifier.Verify(b.Username, b.ClientID, b.Password); err != nil {
+		done := telemetry.Time("login.wallet")
+		err := m.verifier.Verify(b.Username, b.ClientID, b.Password)
+		done()
+		if err != nil {
 			if err != web3.ErrReplay {
 				m.fails.Fail(key)
 			}
@@ -272,7 +288,10 @@ func (m mqttRoutes) user(e *core.RequestEvent) error {
 		m.logf("mqtt user %s %s web3 ok", b.Username, b.ClientID)
 		return allow(e)
 	}
-	if !m.gate.Do(func() bool { return store.CheckPassword(m.app, b.Username, b.Password) }) {
+	if !m.gate.Do(func() bool {
+		defer telemetry.Time("login.password")() // the hash check: the slow part of a login
+		return store.CheckPassword(m.app, b.Username, b.Password)
+	}) {
 		m.fails.Fail(key)
 		m.hub.LoginDenied.Add(1)
 		m.hub.SeeLogin(b.ClientID, b.Username, "wrong")
@@ -325,12 +344,16 @@ func (m mqttRoutes) acl(e *core.RequestEvent) error {
 	if m.subAll && b.Acc == acl.AccSubscribe {
 		return allow(e) // delivery is still checked message by message (acc 1)
 	}
+	done := telemetry.Time("acl.rules")
 	rules, err := store.RulesFor(m.app, user)
+	done()
 	if err != nil {
 		return deny(e)
 	}
 	// Counts are of questions go-auth asks; its 60 s cache answers the repeats.
+	done = telemetry.Time("acl.check")
 	ok := acl.Check(rules, user, b.ClientID, b.Topic, b.Acc)
+	done()
 	m.logf("mqtt acl %s %s %d %s %v", user, b.ClientID, b.Acc, b.Topic, ok)
 	m.hub.SeeACL(b.ClientID, user, b.Topic, b.Acc, ok)
 	if !ok {
@@ -647,6 +670,7 @@ func keepACLFile(app core.App, path, sysUser string) {
 	write := func() {
 		mu.Lock()
 		defer mu.Unlock()
+		defer telemetry.Time("aclfile.write")() // read every rule, render, compare with the file
 		text, skipped, err := aclfile.FromApp(app, sysUser)
 		if err != nil {
 			app.Logger().Warn("acl file: reading the rules", "error", err)

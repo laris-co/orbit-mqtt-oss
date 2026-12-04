@@ -319,26 +319,63 @@ function Entry({ e, onToggle, onRemove, onDelRule, reload, setMsg }) {
   </section>`;
 }
 
-// ── Clients: client ids seen through auth ───────────────────────────────────────────────────
+// ── Clients: who is connected now (the broker's connect and disconnect log lines) ───────────
 function Clients() {
   const [q, setQ] = useState("");
-  const [d, err] = usePoll(() => api("/clients?limit=300&q=" + encodeURIComponent(q)), 3000, [q]);
+  const [state, setState] = useState("");
+  const [d, err] = usePoll(() => api("/clients?limit=300&state=" + state + "&q=" + encodeURIComponent(q)), 3000, [q, state]);
   if (err && !d) return html`<${Err} e=${err} />`;
   const tone = (l) => (l === "ok" ? "ok" : l ? "bad" : "plain");
-  return html`<${Panel} title="Clients" note="Seen through logins and topic checks since orbit started. Not a live connection list."
-    right=${html`<${Input} aria-label="filter clients" placeholder="client id or username" value=${q} onInput=${(e) => setQ(e.target.value)} class="w-56 font-mono" />`}>
+  const stateTag = (c) => c.state === "online" ? html`<${Tag} tone="ok">online</${Tag}>` : c.state === "offline" ? html`<${Tag} tone="bad">offline</${Tag}>` : html`<${Tag}>not known</${Tag}>`;
+  const earlier = d && +d.broker_connected > d.online ? +d.broker_connected - d.online : 0;
+  return html`<${Panel} title="Clients" note="Online and offline come from the broker's own connect and disconnect lines, since orbit started watching."
+    right=${html`<div class="flex flex-wrap items-center gap-2">
+      <div class="flex gap-1" role="group" aria-label="state">${[["", "all"], ["online", "online"], ["offline", "offline"], ["unknown", "not known"]].map(([k, label]) => html`
+        <button key=${k} type="button" aria-pressed=${state === k} onClick=${() => setState(k)}
+          class=${"rounded border px-2.5 py-1 text-sm " + (state === k ? "border-accent font-semibold text-accent" : "border-line text-ink-2 hover:text-ink")}>${label}</button>`)}</div>
+      <${Input} aria-label="filter clients" placeholder="client id or username" value=${q} onInput=${(e) => setQ(e.target.value)} class="w-56 font-mono" /></div>`}>
     <${Stale} e=${err} />
-    ${!d ? html`<${Loading} />` : d.clients.length === 0 ? html`<p class="text-sm text-ink-3">No client has logged in since orbit started.</p>` : html`
-    <p class="mb-3 text-sm text-ink-3">${d.total} client ids seen · showing ${d.clients.length}</p>
-    <div class="overflow-x-auto"><table class="w-full min-w-[720px] text-sm">
-      <thead><tr class="border-b border-line"><${Th}>client id</${Th}><${Th}>username</${Th}><${Th}>last login</${Th}><${Th} right>ok / refused</${Th}><${Th}>last topic check</${Th}><${Th} right>last seen</${Th}></tr></thead>
+    ${!d ? html`<${Loading} />` : html`
+    <p class="mb-3 text-sm text-ink-3"><span class="font-semibold text-ok">${num(d.online)} online</span> by name · broker counts ${num(d.broker_connected)} connected${earlier ? html` · ${num(earlier)} connected before orbit watched, shown as "not known" until they reconnect` : ""} · ${num(d.total)} client ids seen · showing ${d.clients.length}</p>
+    ${d.clients.length === 0 ? html`<p class="text-sm text-ink-3">No client here yet.</p>` : html`
+    <div class="overflow-x-auto"><table class="w-full min-w-[860px] text-sm">
+      <thead><tr class="border-b border-line"><${Th}>state</${Th}><${Th}>client id</${Th}><${Th}>username</${Th}><${Th}>from</${Th}><${Th}>last login</${Th}><${Th}>last topic check</${Th}><${Th} right>last seen</${Th}></tr></thead>
       <tbody>${d.clients.map((c) => html`<tr key=${c.clientid + "\u0000" + c.username} class="border-b border-line align-top last:border-0">
+        <td class="whitespace-nowrap px-3 py-2">${stateTag(c)}${c.state ? html`<div class="mt-1 text-xs text-ink-3">${ago(c.since)}</div>` : ""}${c.ended ? html`<div class="mt-1 max-w-44 whitespace-normal text-xs text-ink-3">${c.ended}</div>` : ""}</td>
         <td class="break-all px-3 py-2 font-mono text-ink">${c.clientid || html`<span class="text-ink-3">(empty)</span>`}</td>
-        <td class="break-all px-3 py-2 font-mono text-ink-2">${c.username}</td>
-        <td class="px-3 py-2">${c.login ? html`<${Tag} tone=${tone(c.login)}>${c.login}</${Tag}>` : html`<span class="text-ink-3">–</span>`}</td>
-        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${num(c.logins)} / ${num(c.denied)}</td>
+        <td class="break-all px-3 py-2 font-mono text-ink-2">${c.username || html`<span class="text-ink-3">–</span>`}</td>
+        <td class="px-3 py-2 font-mono text-xs text-ink-2">${c.addr ? html`${c.addr}<div class="mt-1 font-sans text-ink-3">MQTT ${c.mqtt || "?"} · keepalive ${c.keepalive} s</div>` : html`<span class="text-ink-3">–</span>`}</td>
+        <td class="px-3 py-2">${c.login ? html`<${Tag} tone=${tone(c.login)}>${c.login}</${Tag}><span class="ml-2 font-mono text-xs tabular-nums text-ink-3">${num(c.logins)} / ${num(c.denied)}</span>` : html`<span class="text-ink-3">–</span>`}</td>
         <td class="px-3 py-2">${c.last_topic ? html`<span class=${"mr-2 text-xs font-medium " + (c.last_allowed ? "text-ok" : "text-bad")}>${c.last_access} ${c.last_allowed ? "allowed" : "denied"}</span><span class="break-all font-mono text-ink-2">${c.last_topic}</span>` : html`<span class="text-ink-3">–</span>`}</td>
         <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${ago(c.last)}</td></tr>`)}</tbody>
+    </table></div>`}`}
+  <//>`;
+}
+
+// ── Timings: what orbit spends its time on ─────────────────────────────────────────────────
+function Timings() {
+  const [d, err] = usePoll(() => api("/telemetry"), 5000);
+  if (err && !d) return html`<${Err} e=${err} />`;
+  const f = (v) => (v >= 100 ? Math.round(v).toLocaleString() : v >= 10 ? v.toFixed(1) : v.toFixed(2));
+  const slow = (v) => (v >= 100 ? "text-bad" : v >= 10 ? "text-accent" : "text-ink-2");
+  return html`<${Panel} title="Timings" note=${d ? "Every HTTP route, slow function and MCP call since " + new Date(d.since).toLocaleString() + ". Most total time first. Times in ms; percentiles are bucket edges (at most this)." : ""}>
+    <${Stale} e=${err} />
+    ${!d ? html`<${Loading} />` : d.rows.length === 0 ? html`<p class="text-sm text-ink-3">Nothing timed yet.</p>` : html`
+    <p class="mb-3 text-sm text-ink-3"><span class="font-mono">http POST /goauth/acl</span> is the broker asking orbit about one topic: it should stay near zero calls a minute, the ACL file answers the rest inside the broker.</p>
+    <div class="overflow-x-auto"><table class="w-full min-w-[820px] text-sm">
+      <thead><tr class="border-b border-line"><${Th}>what</${Th}><${Th} right>calls</${Th}><${Th} right>/ min</${Th}><${Th} right>errors</${Th}><${Th} right>avg</${Th}><${Th} right>p50</${Th}><${Th} right>p95</${Th}><${Th} right>p99</${Th}><${Th} right>max</${Th}><${Th} right>total s</${Th}><${Th} right>last</${Th}></tr></thead>
+      <tbody>${d.rows.map((r) => html`<tr key=${r.name} class="border-b border-line last:border-0">
+        <td class="break-all px-3 py-2 font-mono text-ink">${r.name}</td>
+        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink">${num(r.count)}</td>
+        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${num(r.per_min)}</td>
+        <td class=${"px-3 py-2 text-right font-mono tabular-nums " + (r.errors ? "text-bad" : "text-ink-3")}>${num(r.errors)}</td>
+        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${f(r.avg_ms)}</td>
+        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${f(r.p50_ms)}</td>
+        <td class=${"px-3 py-2 text-right font-mono tabular-nums " + slow(r.p95_ms)}>${f(r.p95_ms)}</td>
+        <td class=${"px-3 py-2 text-right font-mono tabular-nums " + slow(r.p99_ms)}>${f(r.p99_ms)}</td>
+        <td class=${"px-3 py-2 text-right font-mono tabular-nums " + slow(r.max_ms)}>${f(r.max_ms)}</td>
+        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${f(r.total_ms / 1000)}</td>
+        <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${ago(r.last)}</td></tr>`)}</tbody>
     </table></div>`}
   <//>`;
 }
@@ -542,7 +579,7 @@ function Config() {
 
 // ── shell: side rail on wide screens, a tab row on phones; one column for every view ────────
 const TABS = [
-  ["overview", "Overview", Overview], ["clients", "Clients", Clients], ["topics", "Topics", Topics], ["rates", "Rates", Rates],
+  ["overview", "Overview", Overview], ["clients", "Clients", Clients], ["topics", "Topics", Topics], ["rates", "Rates", Rates], ["timings", "Timings", Timings],
   ["devices", "Devices & rules", Devices], ["check", "Topic check", Check], ["mcp", "MCP", Mcp], ["config", "Config", Config],
 ];
 const pick = () => (TABS.some(([k]) => k === location.hash.slice(1)) ? location.hash.slice(1) : "overview");
