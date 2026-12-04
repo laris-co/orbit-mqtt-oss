@@ -59,6 +59,10 @@ services:
       ORBIT_ACL_FILE: ${ORBIT_ACL_FILE-/acl/acl}    # rules as a file for the broker; unset = every ACL question comes to orbit over HTTP
       ORBIT_METRICS_PASSWORD: ${ORBIT_METRICS_PASSWORD:-}  # 16+ chars = the telegraf login; empty = none
       ORBIT_METRICS_DAYS: ${ORBIT_METRICS_DAYS:-7}           # CPU/memory history kept in data.db
+      ORBIT_LOG_DAYS: ${ORBIT_LOG_DAYS:-3}                   # PocketBase request log kept (failed requests only); 0 = none
+      ORBIT_CLIENT_EVENTS_DAYS: ${ORBIT_CLIENT_EVENTS_DAYS:-14}      # login/connect events kept
+      ORBIT_CLIENT_EVENTS_MAX: ${ORBIT_CLIENT_EVENTS_MAX:-200000}    # and never more rows than this
+      ORBIT_DISK_MIN_FREE_MB: ${ORBIT_DISK_MIN_FREE_MB:-1024}        # under this much free disk, events are not stored
       ORBIT_MSG_LIMIT: ${ORBIT_MSG_LIMIT:-0}                 # flag logins above N messages a minute; 0 = off
     volumes:
       - orbit-data:/pb_data   # the whole state: devices, wallets, rules, admins, passkeys

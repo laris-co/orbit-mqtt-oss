@@ -46,7 +46,7 @@ func TestClientHistory(t *testing.T) {
 		t.Fatalf("activity: %+v %v", act, err)
 	}
 
-	if err := PruneClientEvents(app, 14*24*time.Hour); err != nil {
+	if err := PruneClientEvents(app, 14*24*time.Hour, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	ev, _ := ClientEvents(app, "sensor", "", "", 0)
@@ -59,5 +59,37 @@ func TestClientHistory(t *testing.T) {
 	all, _ := ClientsOf(app, "", 0)
 	if len(all) != 1 || all[0].ClientID != "c1" {
 		t.Fatalf("client ids that only ever failed, long ago, are pruned (c2, x): %+v", all)
+	}
+}
+
+func TestClientHistoryRowCaps(t *testing.T) {
+	app, err := tests.NewTestApp()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Cleanup()
+	if err := EnsureClients(app); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	var rows []ClientRow
+	var events []ClientEvent
+	for i := 0; i < 50; i++ {
+		rows = append(rows, ClientRow{ClientID: "c" + string(rune('A'+i)), Username: "u", First: now.Unix(), Last: now.Unix() + int64(i), Connects: 1})
+		events = append(events, ClientEvent{T: now.UnixMilli() + int64(i), ClientID: "c", Username: "u", Kind: "connect"})
+	}
+	if err := SaveClients(app, rows, events); err != nil {
+		t.Fatal(err)
+	}
+	if err := PruneClientEvents(app, time.Hour, 10, 5); err != nil {
+		t.Fatal(err)
+	}
+	ev, _ := ClientEvents(app, "", "", "", 0)
+	all, _ := ClientsOf(app, "", 0)
+	if len(ev) != 10 || len(all) != 5 {
+		t.Fatalf("after caps of 10 events and 5 client ids: %d events, %d client ids", len(ev), len(all))
+	}
+	if ev[0].T != now.UnixMilli()+49 {
+		t.Fatalf("the newest event must stay: %+v", ev[0])
 	}
 }

@@ -234,6 +234,15 @@ function Overview() {
     <${Panel} title="Host" note="The machine itself, then this stack's containers. From telegraf every 10 s. Container CPU is per core: 100% = one core busy.">
       <${Usage} />
     <//>
+    ${s.storage && html`<${Panel} title="Storage" note="What orbit keeps on disk, and the room left. Every list has a day limit and a row cap."
+      right=${s.storage.low ? html`<${Tag} tone="bad">disk low: events not stored</${Tag}>` : html`<${Tag} tone="ok">room ok</${Tag}>`}>
+      <${Strip} items=${[
+        ["orbit data", bytes(s.storage.data_bytes), Object.entries(s.storage.files || {}).map(([k, v]) => k + " " + bytes(v)).join(" · ")],
+        ["disk free", bytes(s.storage.free_bytes), "of " + bytes(s.storage.total_bytes) + " (" + Math.round(100 * s.storage.free_bytes / (s.storage.total_bytes || 1)) + "% free)"],
+        ["floor", bytes(s.storage.min_free_bytes), "under it, orbit stops storing client events"],
+        ["broker store", bytes(t["store/messages/bytes"]), num(t["store/messages/count"]) + " messages, retained and queued"],
+      ]} />
+    <//>`}
     <${Panel} title="Logins and topic checks" note=${"since " + new Date(s.since).toLocaleString()}>
       <${Strip} items=${[
         ["logins ok", num(s.logins.OK)],

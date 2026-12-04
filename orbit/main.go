@@ -35,6 +35,7 @@ import (
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/acl"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/aclfile"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/admin"
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/disk"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/mcpserver"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/mosqimport"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/oauth"
@@ -106,8 +107,14 @@ func main() {
 			return err
 		}
 		// PocketBase's own per-IP limits for /api (admin login, records). Kong limits /, too.
-		if st := e.App.Settings(); !st.RateLimits.Enabled {
+		// Its request log (auxiliary.db) is kept ORBIT_LOG_DAYS (default 3, 0 = no request log).
+		logDays := 3
+		if v, err := strconv.Atoi(os.Getenv("ORBIT_LOG_DAYS")); err == nil && v >= 0 {
+			logDays = v
+		}
+		if st := e.App.Settings(); !st.RateLimits.Enabled || st.Logs.MaxDays != logDays {
 			st.RateLimits.Enabled = true
+			st.Logs.MaxDays = logDays
 			return e.App.Save(st)
 		}
 		return nil
@@ -122,6 +129,10 @@ func main() {
 		if subMode != "" && subMode != "mosquitto" && subMode != "strict" {
 			se.App.Logger().Warn("ORBIT_SUBSCRIBE must be strict or mosquitto: using strict", "got", subMode)
 		}
+		// Successful requests are not written to PocketBase's request log: the broker's login and
+		// topic questions alone made 65 MB of it in an hour. Failed ones still are; the counts and
+		// times of every route are in orbit_telemetry.
+		se.Router.Bind(apis.SkipSuccessActivityLog())
 		// Time every HTTP route by its pattern ("POST /goauth/acl"); a request no route matches
 		// is "http (no route)", so a scanner cannot make new names.
 		se.Router.BindFunc(func(e *core.RequestEvent) error {
@@ -193,7 +204,14 @@ func main() {
 			hub.LogResources(5*time.Minute, func(f string, a ...any) { se.App.Logger().Info(fmt.Sprintf(f, a...)) })
 			keepMetrics(se.App, hub)
 		}
-		keepClients(se.App, hub)
+		// The size of orbit's data and the room left on its disk, every 30 s.
+		minFreeMB, _ := strconv.ParseInt(os.Getenv("ORBIT_DISK_MIN_FREE_MB"), 10, 64)
+		if minFreeMB <= 0 {
+			minFreeMB = 1024
+		}
+		space := disk.Watch(se.App.DataDir(), minFreeMB<<20, 30*time.Second)
+		hub.Storage = func() any { return space.Report() }
+		keepClients(se.App, hub, space)
 		pruneMCPCalls(se.App)
 		return se.Next()
 	})
@@ -641,11 +659,18 @@ func pruneMCPCalls(app core.App) {
 
 // keepClients saves what clients did (logins, connects, disconnects) every 10 s, in one
 // transaction, and drops events older than ORBIT_CLIENT_EVENTS_DAYS (default 14).
-func keepClients(app core.App, hub *stats.Hub) {
+func keepClients(app core.App, hub *stats.Hub, space *disk.Watcher) {
 	days, _ := strconv.Atoi(os.Getenv("ORBIT_CLIENT_EVENTS_DAYS"))
 	if days <= 0 {
 		days = 14
 	}
+	// row caps: about 100 bytes an event, so 200,000 events is about 30 MB with its indexes
+	maxEvents, _ := strconv.Atoi(os.Getenv("ORBIT_CLIENT_EVENTS_MAX"))
+	if maxEvents <= 0 {
+		maxEvents = 200000
+	}
+	const maxClientRows = 100000
+	wasLow := false
 	go func() {
 		tick := time.NewTicker(10 * time.Second)
 		for n := 0; ; n++ {
@@ -660,6 +685,16 @@ func keepClients(app core.App, hub *stats.Hub) {
 			for _, e := range hist.Events {
 				events = append(events, store.ClientEvent{T: e.T.UnixMilli(), ClientID: e.ClientID, Username: e.Username, Kind: e.Kind, Detail: e.Detail})
 			}
+			// Disk under the floor: keep the counters (a fixed row per client id), store no events.
+			if low := space.Low(); low {
+				events = nil
+				if !wasLow {
+					app.Logger().Warn("disk space low: client events are not stored until there is room", "free_bytes", space.Report().FreeBytes)
+				}
+				wasLow = true
+			} else {
+				wasLow = false
+			}
 			done := telemetry.Time("clients.save")
 			err := store.SaveClients(app, rows, events)
 			done()
@@ -667,7 +702,7 @@ func keepClients(app core.App, hub *stats.Hub) {
 				app.Logger().Warn("client history: save failed", "err", err, "rows", len(rows), "events", len(events))
 			}
 			if n%360 == 0 {
-				if err := store.PruneClientEvents(app, time.Duration(days)*24*time.Hour); err != nil {
+				if err := store.PruneClientEvents(app, time.Duration(days)*24*time.Hour, maxEvents, maxClientRows); err != nil {
 					app.Logger().Warn("client history: prune failed", "err", err)
 				}
 			}

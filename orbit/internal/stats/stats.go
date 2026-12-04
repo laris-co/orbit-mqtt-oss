@@ -45,6 +45,8 @@ type Hub struct {
 	Start    time.Time
 	Fails    *ratelimit.Failures
 	FailsMax int
+	// Storage, when set, returns the storage part of the snapshot (internal/disk).
+	Storage func() any
 
 	LoginOK, LoginDenied, LoginLocked atomic.Int64
 	ACLAllow, ACLDeny                 atomic.Int64
@@ -254,6 +256,8 @@ type Snapshot struct {
 	} `json:"broker"`
 	// Resources is CPU and memory per container and for the host, when telegraf feeds it.
 	Resources *Resources `json:"resources,omitempty"`
+	// Storage is the size of orbit's data and the free space on its disk (internal/disk).
+	Storage any `json:"storage,omitempty"`
 }
 
 // traffic is the $SYS subset worth showing; Mosquitto publishes them every sys_interval seconds.
@@ -263,7 +267,7 @@ var traffic = []string{
 	"messages/received", "messages/sent", "bytes/received", "bytes/sent",
 	"load/messages/received/1min", "load/messages/sent/1min",
 	"load/bytes/received/1min", "load/bytes/sent/1min", "load/connections/1min",
-	"store/messages/count", "heap/current",
+	"store/messages/count", "store/messages/bytes", "heap/current",
 }
 
 // Snapshot reads every number at once.
@@ -274,6 +278,9 @@ func (h *Hub) Snapshot() Snapshot {
 	s.ACL.Allow, s.ACL.Deny = h.ACLAllow.Load(), h.ACLDeny.Load()
 	s.RateLimit.WrongLoginsPerMinute = h.FailsMax
 	s.RateLimit.LockedNow = h.Fails.Locked()
+	if h.Storage != nil {
+		s.Storage = h.Storage()
+	}
 	s.Broker.Watching = h.connected.Load()
 	s.Broker.Traffic = map[string]string{}
 	h.mu.Lock()

@@ -95,16 +95,33 @@ func SaveClients(app core.App, rows []ClientRow, events []ClientEvent) error {
 }
 
 // PruneClientEvents drops events older than keep, and client ids that never logged in or
-// connected (wrong passwords only) and were last seen before that.
-func PruneClientEvents(app core.App, keep time.Duration) error {
+// connected (wrong passwords only) and were last seen before that. Then the row caps, so a storm
+// of logins or of made-up client ids cannot grow the database without end: only the newest
+// maxEvents events and the maxClients client ids seen last are kept (0 = no cap).
+func PruneClientEvents(app core.App, keep time.Duration, maxEvents, maxClients int) error {
 	cut := time.Now().Add(-keep)
-	if _, err := app.NonconcurrentDB().NewQuery(`DELETE FROM orbit_client_events WHERE t < {:t}`).
+	db := app.NonconcurrentDB()
+	if _, err := db.NewQuery(`DELETE FROM orbit_client_events WHERE t < {:t}`).
 		Bind(dbx.Params{"t": cut.UnixMilli()}).Execute(); err != nil {
 		return err
 	}
-	_, err := app.NonconcurrentDB().NewQuery(`DELETE FROM orbit_clients WHERE logins_ok = 0 AND connects = 0 AND last < {:t}`).
-		Bind(dbx.Params{"t": cut.Unix()}).Execute()
-	return err
+	if _, err := db.NewQuery(`DELETE FROM orbit_clients WHERE logins_ok = 0 AND connects = 0 AND last < {:t}`).
+		Bind(dbx.Params{"t": cut.Unix()}).Execute(); err != nil {
+		return err
+	}
+	if maxEvents > 0 {
+		if _, err := db.NewQuery(`DELETE FROM orbit_client_events WHERE t < (SELECT t FROM orbit_client_events ORDER BY t DESC LIMIT 1 OFFSET {:n})`).
+			Bind(dbx.Params{"n": maxEvents - 1}).Execute(); err != nil {
+			return err
+		}
+	}
+	if maxClients > 0 {
+		if _, err := db.NewQuery(`DELETE FROM orbit_clients WHERE last < (SELECT last FROM orbit_clients ORDER BY last DESC LIMIT 1 OFFSET {:n})`).
+			Bind(dbx.Params{"n": maxClients - 1}).Execute(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ClientsOf returns the client ids seen under username ("" = every username), newest first.

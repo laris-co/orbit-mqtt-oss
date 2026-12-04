@@ -321,6 +321,10 @@ Which Orbit is running:
 | `ORBIT_BROKER_CONF` | `/etc/orbit/broker` | broker config files shown read-only in the web UI |
 | `ORBIT_METRICS_PASSWORD` | empty | 16+ chars = the telegraf login (`orbit-metrics`) |
 | `ORBIT_METRICS_DAYS` | 7 | days of CPU/memory history kept in data.db |
+| `ORBIT_LOG_DAYS` | 3 | days of PocketBase's request log (auxiliary.db); only failed requests are logged; 0 = none |
+| `ORBIT_CLIENT_EVENTS_DAYS` | 14 | days of login / connect / disconnect events kept |
+| `ORBIT_CLIENT_EVENTS_MAX` | 200000 | and never more event rows than this (about 30 MB) |
+| `ORBIT_DISK_MIN_FREE_MB` | 1024 | free disk floor: under it orbit stops storing client events and says so in `orbit_stats` (`storage.low`) and Overview |
 | `ORBIT_MSG_LIMIT` | 0 | flag logins above this many messages a minute; 0 = off |
 | `ORBIT_AUTH_LOG` | `0` | `1` logs every auth and ACL answer (never the password) |
 | `ORBIT_DATA` | `/pb_data` in the image | PocketBase data directory |
