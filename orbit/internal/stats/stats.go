@@ -59,7 +59,10 @@ type Hub struct {
 	sysAt     time.Time
 	connected atomic.Bool
 	mqc       mqtt.Client // orbit's own login on the broker: reads $SYS and #, clears retained
-	watchAt   time.Time   // when the # subscription last started: "stale" means since then
+	url       string      // the broker, for the short per-filter reads of retained messages (scan.go)
+	id        Identity
+	scans     map[string]scanDone
+	watchAt   time.Time // when the # subscription last started: "stale" means since then
 
 	// WatchTopics: also subscribe to # and keep the last message of each topic, for the web UI.
 	// Every message is then delivered to orbit too: turn it off on a very busy broker.
@@ -247,6 +250,9 @@ func (h *Hub) WatchBroker(url string, id Identity, logf func(string, ...any)) {
 			h.connected.Store(false)
 			logf("stats: lost the broker: %v", err)
 		})
+	h.mu.Lock()
+	h.url, h.id = url, id
+	h.mu.Unlock()
 	h.mqc = mqtt.NewClient(opts)
 	h.mqc.Connect() // with ConnectRetry this returns at once and keeps trying
 }

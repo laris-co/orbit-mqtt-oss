@@ -52,6 +52,16 @@
   tbody > tr:hover > td { background: color-mix(in oklch, var(--color-raise) 55%, transparent); }
   @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: 0ms !important; animation: none !important; } }
 }
+/* phones: a wide table (class "stack") becomes one block per row, label · value, values on one left edge.
+   Class rules outside any layer on purpose: they must win over the cells' own utilities (text-right, min-w-*). */
+@media (max-width: 639.98px) {
+  table.stack { min-width: 0; }
+  table.stack thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  table.stack, table.stack tbody, table.stack tr { display: block; }
+  table.stack tr { padding: 0.5rem 0; }
+  table.stack td { display: block; position: relative; min-width: 0; max-width: none; width: auto; min-height: 1.75rem; padding: 0.1875rem 0 0.1875rem 7.5rem; text-align: left; white-space: normal; }
+  table.stack td::before { content: attr(data-label); position: absolute; left: 0; top: 0.1875rem; width: 7rem; font-family: var(--font-sans); font-size: 13px; line-height: 1.25rem; font-weight: 400; color: var(--color-ink-3); }
+}
 </style>
 </head>
 <body class="min-h-dvh antialiased">
@@ -86,25 +96,47 @@ async function api(path, opts = {}) {
 function usePoll(fn, ms, deps = []) {
   const [data, setData] = useState(null);
   const [err, setErr] = useState(null);
+  const [at, setAt] = useState(0); // when the last good answer came (ms)
   const load = useCallback(async () => {
-    try { setData(await fn()); setErr(null); } catch (e) { setErr(e); }
+    try { setData(await fn()); setErr(null); setAt(Date.now()); } catch (e) { setErr(e); }
   }, deps);
   useEffect(() => { load(); if (!ms) return; const t = setInterval(load, ms); return () => clearInterval(t); }, [load, ms]);
-  return [data, err, load];
+  return [data, err, load, at];
 }
-const ago = (t) => { if (!t) return "–"; const s = Math.max(0, Math.round((Date.now() - new Date(t)) / 1000)); return s < 60 ? s + " s ago" : s < 3600 ? Math.round(s / 60) + " min ago" : Math.round(s / 3600) + " h ago"; };
-const bytes = (v) => { if (v === undefined || v === null || v === "" || isNaN(+v)) return "–"; let n = +v, i = 0; const u = ["B", "KB", "MB", "GB", "TB"]; while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; } return (i ? n.toFixed(1) : n) + " " + u[i]; };
+// ages: relative under an hour; from one hour up the local clock time (with the date when not today)
+const rel = (t) => { if (!t) return "—"; const s = Math.max(0, Math.round((Date.now() - new Date(t)) / 1000)); return s < 60 ? s + " s ago" : s < 3600 ? Math.round(s / 60) + " min ago" : s < 86400 ? Math.round(s / 3600) + " h ago" : Math.round(s / 86400) + " d ago"; };
+const ago = (t) => {
+  if (!t) return "—";
+  const d = new Date(t);
+  if (Date.now() - d < 3600e3) return rel(t);
+  const hm = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  return d.toDateString() === new Date().toDateString() ? hm : d.toLocaleDateString([], { month: "short", day: "numeric" }) + " " + hm;
+};
+const Ago = ({ t }) => (t ? html`<span class="tabular-nums" title=${rel(t) + " · " + new Date(t).toLocaleString()}>${ago(t)}</span>` : "—");
+const pl = (n, w) => num(n) + " " + w + (+n === 1 ? "" : "s");
+// "1991 seconds" from $SYS -> "33 min"
+const dur = (v) => { const s = parseInt(v, 10); if (isNaN(s)) return v || "—"; const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60); return d ? d + " d " + h + " h" : h ? h + " h " + m + " min" : m ? m + " min" : s + " s"; };
+const bytes = (v) => { if (v === undefined || v === null || v === "" || isNaN(+v)) return "—"; let n = +v, i = 0; const u = ["B", "KB", "MB", "GB", "TB"]; while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; } return (i ? n.toFixed(1) : n) + " " + u[i]; };
 // A topic breaks only after a "/" (and inside a level only when one level alone is too wide).
 const Topic = ({ t }) => html`<span class="[overflow-wrap:anywhere] font-mono">${String(t).split("/").map((p, i) => i ? html`/<wbr />${p}` : p)}</span>`;
-const num = (v) => (v === undefined || v === null || v === "" ? "–" : isNaN(+v) ? v : (+v).toLocaleString());
+const num = (v) => (v === undefined || v === null || v === "" ? "—" : isNaN(+v) ? v : (+v).toLocaleString());
 
 // ── pieces ──────────────────────────────────────────────────────────────────────────────────
-const Panel = ({ title, note, right, children }) => html`
+// "updated 3 s ago": when this panel's numbers last came in; ticks each second
+function Updated({ at }) {
+  const [, tick] = useState(0);
+  useEffect(() => { const t = setInterval(() => tick((n) => n + 1), 1000); return () => clearInterval(t); }, []);
+  if (!at) return null;
+  const s = Math.max(0, Math.round((Date.now() - at) / 1000));
+  return html`<span class=${"whitespace-nowrap text-[13px] tabular-nums " + (s > 60 ? "text-accent" : "text-ink-3")}>updated ${s < 60 ? s + " s" : Math.round(s / 60) + " min"} ago</span>`;
+}
+const Panel = ({ title, note, right, updated, children }) => html`
   <section class="rounded-lg border border-line bg-panel">
     <header class="border-b border-line px-5 py-3">
       <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
         <h2 class="text-base font-semibold text-ink">${title}</h2>
-        ${right && html`<div class="ml-auto flex items-center gap-2">${right}</div>`}
+        <${Updated} at=${updated} />
+        ${right && html`<div class="ml-auto flex flex-wrap items-center gap-2">${right}</div>`}
       </div>
       ${note && html`<p class="mt-1 max-w-[78ch] text-sm leading-6 text-ink-3">${note}</p>`}
     </header>
@@ -132,6 +164,24 @@ const Select = ({ value, onChange, options, label }) => html`
   <select aria-label=${label} value=${value} onChange=${onChange} class="rounded-md border border-line bg-raise px-2 py-1.5 text-sm text-ink">
     ${options.map((o) => html`<option key=${o} value=${o}>${o}</option>`)}
   </select>`;
+// one of a few: the filter toggles of every list
+const Seg = ({ label, value, onChange, options }) => html`<div class="flex gap-1" role="group" aria-label=${label}>${options.map(([k, l]) => html`
+  <button key=${k} type="button" aria-pressed=${value === k} onClick=${() => onChange(k)}
+    class=${"rounded border px-2.5 py-1 text-sm " + (value === k ? "border-accent font-semibold text-accent" : "border-line text-ink-2 hover:text-ink")}>${l}</button>`)}</div>`;
+// a risky action asks once more in its own place: no dialog. Keep, Escape, leaving it or 6 s put it back.
+function Sure({ label, ask, yes, onYes, quiet, name }) {
+  const [on, setOn] = useState(false);
+  useEffect(() => { if (!on) return; const t = setTimeout(() => setOn(false), 6000); return () => clearTimeout(t); }, [on]);
+  if (!on) return quiet
+    ? html`<button type="button" class="min-h-7 rounded px-2 py-1 text-sm text-ink-3 hover:text-bad" onClick=${() => setOn(true)} aria-label=${name}>${label}</button>`
+    : html`<${Btn} kind="ghost" onClick=${() => setOn(true)} aria-label=${name}>${label}</${Btn}>`;
+  return html`<span role="group" aria-label=${ask} class="inline-flex max-w-80 flex-wrap items-center justify-end gap-2 whitespace-normal text-left"
+    onMouseDown=${(e) => e.preventDefault()} onKeyDown=${(e) => e.key === "Escape" && setOn(false)}
+    onBlur=${(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setOn(false); }}>
+    <span class="text-sm text-ink">${ask}</span>
+    <${Btn} kind="danger" onClick=${() => { setOn(false); onYes(); }}>${yes}</${Btn}>
+    <${Btn} kind="ghost" autoFocus onClick=${() => setOn(false)}>Keep</${Btn}></span>`;
+}
 const Err = ({ e }) => e && html`<p role="alert" class="rounded-md border border-bad px-3 py-2 text-sm text-bad">${e.message || String(e)}</p>`;
 const Tag = ({ children, tone = "plain" }) => {
   const t = { plain: "border-line text-ink-2", ok: "border-ok text-ok", bad: "border-bad text-bad", accent: "border-accent text-accent" }[tone];
@@ -140,7 +190,7 @@ const Tag = ({ children, tone = "plain" }) => {
 // a poll that failed after a good read keeps the old numbers on screen and says so
 const Stale = ({ e }) => e && html`<p role="status" class="mb-4 rounded-md border border-bad px-3 py-2 text-sm text-bad">Update failed: ${e.message || String(e)} Showing the last good reading.</p>`;
 // JSON objects as key value pairs (call arguments, topic payloads); anything else as text
-const Kv = ({ text, empty = "–" }) => {
+const Kv = ({ text, empty = "—" }) => {
   let v; try { v = JSON.parse(text); } catch { v = undefined; }
   if (!text) return html`<span class="text-ink-3">${empty}</span>`;
   if (!v || typeof v !== "object" || Array.isArray(v)) return html`<span class="[overflow-wrap:anywhere] font-mono text-ink-2">${text}</span>`;
@@ -195,10 +245,10 @@ function Usage() {
         <dd class="mt-1 font-mono text-xl tabular-nums text-ink">${host.load1.toFixed(2)}</dd>
         <dd class="mt-0.5 text-sm text-ink-3">${host.cpus} cores</dd></div>
       <div class="min-w-0 bg-panel px-4 py-3"><dt class="text-sm text-ink-3">disk /</dt>
-        <dd class=${"mt-1 font-mono text-xl tabular-nums " + (host.disk_percent >= 90 ? "text-bad" : "text-ink")}>${host.disk_percent ? host.disk_percent.toFixed(0) + "%" : "–"}</dd>
+        <dd class=${"mt-1 font-mono text-xl tabular-nums " + (host.disk_percent >= 90 ? "text-bad" : "text-ink")}>${host.disk_percent ? host.disk_percent.toFixed(0) + "%" : "—"}</dd>
         <dd class="mt-0.5 text-sm text-ink-3">${host.disk_total_gb ? host.disk_gb.toFixed(0) + " of " + host.disk_total_gb.toFixed(0) + " GB" : ""}</dd></div>
     </dl>` : ""}
-    ${containers.length > 0 && html`<div class="overflow-x-auto"><table class="w-full min-w-[640px] text-sm">
+    ${containers.length > 0 && html`<div class="relative overflow-x-auto"><table class="w-full min-w-[640px] text-sm">
       <thead><tr class="border-b border-line"><${Th}>container</${Th}><${Th} right>CPU</${Th}><${Th}>last hour</${Th}><${Th} right>memory</${Th}><${Th}>last hour</${Th}></tr></thead>
       <tbody>${containers.map((u) => html`<tr key=${u.name} class="border-b border-line last:border-0">
         <td class="px-3 py-2" title=${u.name}><span class="font-medium text-ink">${short[u.name]}</span><span class="block font-mono text-[13px] text-ink-3">${u.name}</span></td>
@@ -230,8 +280,8 @@ function Overview() {
         <${Strip} items=${[
           ["connections / min", num(t["load/connections/1min"])],
           ["stored messages", num(t["store/messages/count"])],
-          ["uptime", t["uptime"] || "–"],
-          ["version", (t["version"] || "–").replace("mosquitto version ", "")],
+          ["uptime", dur(t["uptime"])],
+          ["version", (t["version"] || "—").replace("mosquitto version ", "")],
         ]} />
       </div>
     <//>
@@ -264,9 +314,9 @@ function Overview() {
 
 // ── Users and ACL ─────────────────────────────────────────────────────────────────────────────────
 // ── Users: every login, what it did (data.db), who is online, and managing them ────────────
-const when = (sec) => (sec ? ago(sec * 1000) : "never");
+const when = (sec) => (sec ? html`<${Ago} t=${sec * 1000} />` : "never");
 function Users() {
-  const [list, err, reload] = usePoll(() => api("/users"), 5000);
+  const [list, err, reload, at] = usePoll(() => api("/users"), 5000);
   const [name, setName] = useState(""); const [note, setNote] = useState(""); const [su, setSu] = useState(false);
   const [shown, setShown] = useState(null); const [msg, setMsg] = useState(null); const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState(""); const [q, setQ] = useState("");
@@ -292,11 +342,11 @@ function Users() {
       </div>`}
       <div class="mt-3"><${Err} e=${msg} /></div>
     <//>
-    <${Panel} title="Users" note="Counts are kept in orbit's database since it first saw the login. Online is live. Click a row for its client ids and events."
+    <${Panel} title="Users" updated=${at} note="Counts are kept in orbit's database since it first saw the login. Online is live. Click a row for its client ids and events."
       right=${html`<${Input} aria-label="filter users" placeholder="filter" value=${q} onInput=${(e) => setQ(e.target.value)} class="w-48 font-mono" />`}>
       <${Stale} e=${err} />
       ${!list ? html`<${Loading} />` : rows.length === 0 ? html`<p class="text-sm text-ink-3">No users yet. Add one above.</p>` : html`
-      <div class="overflow-x-auto"><table class="w-full min-w-[900px] text-sm">
+      <div class="relative overflow-x-auto"><table class="w-full min-w-[900px] text-sm">
         <thead><tr class="border-b border-line"><${Th}>user</${Th}><${Th}>status</${Th}><${Th} right>online</${Th}><${Th} right>client ids</${Th}><${Th} right>logins ok / refused</${Th}><${Th} right>connects / drops</${Th}><${Th} right>rules</${Th}><${Th} right>last seen</${Th}><${Th} right><span class="sr-only">actions</span></${Th}></tr></thead>
         <tbody>${rows.map((u) => html`
           <tr key=${u.name} class=${"border-b border-line align-top " + (open === u.name ? "bg-raise" : "")}>
@@ -310,10 +360,11 @@ function Users() {
             <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${num(u.clientids)}</td>
             <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${num(u.logins_ok)} / <span class=${u.logins_bad ? "text-bad" : ""}>${num(u.logins_bad)}</span></td>
             <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${num(u.connects)} / <span class=${u.drops ? "text-accent" : ""}>${num(u.drops)}</span></td>
-            <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${u.kind === "unknown" ? "–" : html`<a href="#acl" class="underline decoration-line underline-offset-4 hover:decoration-accent">${u.superuser ? "all" : num(u.rules)}</a>`}</td>
+            <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${u.kind === "unknown" ? "—" : html`<a href="#acl" class="underline decoration-line underline-offset-4 hover:decoration-accent">${u.superuser ? "all" : num(u.rules)}</a>`}</td>
             <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${when(u.last)}</td>
-            <td class="whitespace-nowrap px-3 py-2 text-right">${u.kind !== "unknown" && html`<span class="inline-flex gap-2">
-              <${Btn} kind="ghost" onClick=${() => toggle(u)}>${u.disabled ? "Enable" : "Disable"}</${Btn}>
+            <td class="px-3 py-2 text-right">${u.kind !== "unknown" && html`<span class="inline-flex items-start justify-end gap-2">
+              ${u.disabled ? html`<${Btn} kind="ghost" onClick=${() => toggle(u)}>Enable</${Btn}>`
+                : html`<${Sure} label="Disable" name=${"disable " + u.name} ask=${"Disable " + u.name + "? Its logins are refused within 60 s; its rules stay."} yes="Yes, disable" onYes=${() => toggle(u)} />`}
               <${Btn} kind="danger" onClick=${() => remove(u)}>Remove</${Btn}></span>`}</td></tr>
           ${open === u.name && html`<tr key=${u.name + ":detail"} class="border-b border-line"><td colspan="9" class="bg-raise px-3 pb-4"><${UserDetail} user=${u.name} /></td></tr>`}`)}</tbody>
       </table></div>`}
@@ -347,7 +398,7 @@ function UserDetail({ user }) {
       <div class="max-h-96 overflow-auto rounded-md border border-line bg-panel"><table class="w-full text-sm">
         <thead><tr class="border-b border-line"><${Th}>when</${Th}><${Th}>what</${Th}><${Th}>client id</${Th}><${Th}>detail</${Th}></tr></thead>
         <tbody>${ev.events.map((x, i) => html`<tr key=${x.t + ":" + i} class="border-b border-line align-top last:border-0">
-          <td class="whitespace-nowrap px-3 py-2 text-ink-3" title=${new Date(x.t).toLocaleString()}>${ago(x.t)}</td>
+          <td class="whitespace-nowrap px-3 py-2 text-ink-3" title=${new Date(x.t).toLocaleString()}><${Ago} t=${x.t} /></td>
           <td class="whitespace-nowrap px-3 py-2"><${Tag} tone=${(KIND[x.kind] || [0, "plain"])[1]}>${(KIND[x.kind] || [x.kind])[0]}</${Tag}></td>
           <td class="min-w-40 break-all px-3 py-2 font-mono text-xs text-ink-2">${x.clientid}</td>
           <td class="px-3 py-2 text-[13px] text-ink-3">${x.kind.startsWith("login") ? "" : x.detail}</td></tr>`)}</tbody>
@@ -359,6 +410,7 @@ function UserDetail({ user }) {
 function Acl() {
   const [list, err, reload] = usePoll(() => api("/list"), 0);
   const [msg, setMsg] = useState(null); const [q, setQ] = useState("");
+  const [form, setForm] = useState(""); // "", "add" or "check": the form open under the Rules header
   const [who, setWho] = useState("*"); const [pattern, setPattern] = useState(""); const [access, setAccess] = useState("readwrite");
   const act = (fn) => async (...a) => { try { setMsg(null); await fn(...a); await reload(); } catch (e) { setMsg(e); } };
   const delRule = act((id) => api("/rules/" + id, { method: "DELETE" }));
@@ -366,22 +418,29 @@ function Acl() {
   if (err) return html`<${Err} e=${err} />`;
   const rows = (list || []).filter((e) => !q || e.name.includes(q) || e.rules.some((r) => r.pattern.includes(q)));
   const total = (list || []).reduce((n, e) => n + e.rules.length, 0);
+  const tool = (k, label) => html`<${Btn} kind="ghost" aria-expanded=${form === k} aria-controls="acl-form" onClick=${() => setForm(form === k ? "" : k)} class=${form === k ? "border-accent" : ""}>${label}</${Btn}>`;
   return html`<div class="space-y-6">
-    <${Panel} title="Add a rule" note="deny wins over every allow. %u is the username, %c the client id; + is one level, # the rest. * is every login.">
-      <form onSubmit=${add} class="flex flex-wrap items-center gap-2">
-        <${Input} aria-label="who" list="acl-who" placeholder="username, 0x wallet, or *" value=${who} onInput=${(e) => setWho(e.target.value)} required class="w-56 font-mono" />
-        <datalist id="acl-who"><option value="*"></option>${(list || []).filter((e) => e.kind !== "everyone").map((e) => html`<option key=${e.name} value=${e.name}></option>`)}</datalist>
-        <${Select} label="access" value=${access} onChange=${(x) => setAccess(x.target.value)} options=${["read", "write", "readwrite", "deny"]} />
-        <${Input} aria-label="topic filter" value=${pattern} onInput=${(x) => setPattern(x.target.value)} placeholder="topic filter, e.g. acme/%u/#" class="min-w-48 flex-1 font-mono" required />
-        <${Btn} type="submit">Add rule</${Btn}>
-      </form>
-      <div class="mt-3"><${Err} e=${msg} /></div>
-    <//>
-    <${Check} />
-    <${Panel} title="Rules" note=${list ? `${total} rules for ${list.length} names. A change reaches the broker within 2 s; an answer it already gave stays cached up to 60 s.` : ""}
-      right=${html`<${Input} aria-label="filter rules" placeholder="user or topic" value=${q} onInput=${(e) => setQ(e.target.value)} class="w-48 font-mono" />`}>
+    <${Panel} title="Rules" note=${list ? `${pl(total, "rule")} for ${pl(list.length, "name")}. A change reaches the broker within 2 s; an answer it already gave stays cached up to 60 s.` : ""}
+      right=${html`<${Input} aria-label="filter rules" placeholder="user or topic" value=${q} onInput=${(e) => setQ(e.target.value)} class="w-48 font-mono" />
+        ${tool("add", "Add rule")}${tool("check", "Check access")}`}>
+      ${form && html`<div id="acl-form" class="mb-5 border-b border-line pb-5">
+        ${form === "add" ? html`
+          <h3 class="text-sm font-semibold text-ink">Add a rule</h3>
+          <p class="mt-1 mb-3 max-w-[78ch] text-sm leading-6 text-ink-3">deny wins over every allow. %u is the username, %c the client id; + is one level, # the rest. * is every login.</p>
+          <form onSubmit=${add} class="flex flex-wrap items-center gap-2">
+            <${Input} aria-label="who" list="acl-who" placeholder="username, 0x wallet, or *" value=${who} onInput=${(e) => setWho(e.target.value)} required class="w-full font-mono sm:w-56" />
+            <datalist id="acl-who"><option value="*"></option>${(list || []).filter((e) => e.kind !== "everyone").map((e) => html`<option key=${e.name} value=${e.name}></option>`)}</datalist>
+            <${Select} label="access" value=${access} onChange=${(x) => setAccess(x.target.value)} options=${["read", "write", "readwrite", "deny"]} />
+            <${Input} aria-label="topic filter" value=${pattern} onInput=${(x) => setPattern(x.target.value)} placeholder="topic filter, e.g. acme/%u/#" class="w-full font-mono sm:w-auto sm:min-w-48 sm:flex-1" required />
+            <${Btn} type="submit">Add rule</${Btn}>
+          </form>` : html`
+          <h3 class="text-sm font-semibold text-ink">Would the broker allow it?</h3>
+          <p class="mt-1 mb-3 max-w-[78ch] text-sm leading-6 text-ink-3">A dry run. Changes nothing and counts no failure.</p>
+          <${Check} />`}
+      </div>`}
+      ${msg && html`<div class="mb-4"><${Err} e=${msg} /></div>`}
       ${list === null ? html`<${Loading} />` : rows.length === 0 ? html`<p class="text-sm text-ink-3">No rules match.</p>` : html`<div class="space-y-4">
-        ${rows.map((e) => html`<${Entry} key=${e.kind + e.name} e=${e} onDelRule=${delRule} reload=${reload} setMsg=${setMsg} startOpen=${rows.length <= 4 || !!q} />`)}</div>`}
+        ${rows.map((e) => html`<${Entry} key=${e.kind + e.name} e=${e} onDelRule=${delRule} reload=${reload} startOpen=${rows.length <= 4 || !!q} />`)}</div>`}
     <//>
     <${Blocked} />
   </div>`;
@@ -390,10 +449,10 @@ function Acl() {
 // ── Blocked: what the broker refused, per rule, counted at the broker ───────────────────────
 function Blocked() {
   const [days, setDays] = useState("1");
-  const [d, err] = usePoll(() => api("/blocked?limit=50&days=" + days), 10000, [days]);
+  const [d, err, , at] = usePoll(() => api("/blocked?limit=50&days=" + days), 10000, [days]);
   if (err && !d) return html`<${Err} e=${err} />`;
   const tot = (d && d.total) || {};
-  return html`<${Panel} title="Blocked" note="What the broker refused, counted at the broker. Dropped = a publish refused at the door. Refused delivery = a message a subscriber may not read."
+  return html`<${Panel} title="Blocked" updated=${at} note="What the broker refused, counted at the broker. Dropped = a publish refused at the door. Refused delivery = a message a subscriber may not read."
     right=${html`<select aria-label="period" value=${days} onChange=${(e) => setDays(e.target.value)} class="rounded border border-line bg-panel px-2 py-1 text-sm text-ink">
       ${[["1", "today"], ["7", "7 days"], ["30", "30 days"]].map(([k, label]) => html`<option key=${k} value=${k}>${label}</option>`)}</select>`}>
     <${Stale} e=${err} />
@@ -406,25 +465,25 @@ function Blocked() {
     ]} />
     <h4 class="mb-2 mt-5 text-sm font-semibold text-ink">By rule · ${days === "1" ? "today (UTC)" : "last " + days + " days"}</h4>
     ${d.rules.length === 0 ? html`<p class="text-sm text-ink-3">Nothing refused in this period.</p>` : html`
-    <div class="overflow-x-auto"><table class="w-full min-w-[640px] text-sm">
+    <div class="relative overflow-x-auto"><table class="stack w-full min-w-[640px] text-sm">
       <thead><tr class="border-b border-line"><${Th}>login</${Th}><${Th}>rule</${Th}><${Th} right>publishes dropped</${Th}><${Th} right>deliveries refused</${Th}><${Th} right>other</${Th}></tr></thead>
       <tbody>${d.rules.map((r) => html`<tr key=${r.username + "|" + r.rule} class="border-b border-line align-top last:border-0">
-        <td class="whitespace-nowrap px-3 py-2 font-mono text-ink">${r.username || "–"}</td>
-        <td class="px-3 py-2 text-ink">${r.rule.startsWith("(") ? html`<span class="text-ink-3">${r.rule}</span>` : html`<span class="font-medium text-bad">deny</span> <${Topic} t=${r.rule} />`}</td>
-        <td class=${"px-3 py-2 text-right font-mono tabular-nums " + (r.publish ? "text-ink" : "text-ink-3")}>${num(r.publish)}</td>
-        <td class=${"px-3 py-2 text-right font-mono tabular-nums " + (r.deliver ? "text-ink" : "text-ink-3")}>${num(r.deliver)}</td>
-        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${num(r.other)}</td></tr>`)}</tbody>
+        <td data-label="login" class="whitespace-nowrap px-3 py-2 font-mono text-ink">${r.username || "—"}</td>
+        <td data-label="rule" class="px-3 py-2 text-ink">${r.rule.startsWith("(") ? html`<span class="text-ink-3">${r.rule}</span>` : html`<span class="font-medium text-bad">deny</span> <${Topic} t=${r.rule} />`}</td>
+        <td data-label="publishes dropped" class=${"px-3 py-2 text-right font-mono tabular-nums " + (r.publish ? "text-ink" : "text-ink-3")}>${num(r.publish)}</td>
+        <td data-label="deliveries refused" class=${"px-3 py-2 text-right font-mono tabular-nums " + (r.deliver ? "text-ink" : "text-ink-3")}>${num(r.deliver)}</td>
+        <td data-label="other" class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${num(r.other)}</td></tr>`)}</tbody>
     </table></div>`}
     ${d.topics.length > 0 && html`
     <h4 class="mb-2 mt-5 text-sm font-semibold text-ink">Topics refused most · since orbit started</h4>
-    <div class="max-h-96 overflow-auto"><table class="w-full min-w-[640px] text-sm">
+    <div class="max-h-96 overflow-auto"><table class="stack w-full min-w-[640px] text-sm">
       <thead><tr class="border-b border-line"><${Th}>topic</${Th}><${Th}>login</${Th}><${Th}>kind</${Th}><${Th} right>count</${Th}><${Th} right>last</${Th}></tr></thead>
       <tbody>${d.topics.map((t) => html`<tr key=${t.username + "|" + t.kind + "|" + t.topic} class="border-b border-line align-top last:border-0">
-        <td class="px-3 py-2 text-ink"><${Topic} t=${t.topic} /></td>
-        <td class="whitespace-nowrap px-3 py-2 font-mono text-ink-2">${t.username}</td>
-        <td class="whitespace-nowrap px-3 py-2 text-ink-2">${t.kind}</td>
-        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink">${num(t.n)}</td>
-        <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${ago(t.last)}</td></tr>`)}</tbody>
+        <td data-label="topic" class="px-3 py-2 text-ink"><${Topic} t=${t.topic} /></td>
+        <td data-label="login" class="whitespace-nowrap px-3 py-2 font-mono text-ink-2">${t.username}</td>
+        <td data-label="kind" class="whitespace-nowrap px-3 py-2 text-ink-2">${t.kind}</td>
+        <td data-label="count" class="px-3 py-2 text-right font-mono tabular-nums text-ink">${num(t.n)}</td>
+        <td data-label="last" class="whitespace-nowrap px-3 py-2 text-right text-ink-3"><${Ago} t=${t.last} /></td></tr>`)}</tbody>
     </table></div>`}`}
   <//>`;
 }
@@ -435,15 +494,15 @@ function CopyBtn({ text }) {
   return html`<${Btn} kind="ghost" onClick=${copy} aria-live="polite">${st || "Copy"}</${Btn}>`;
 }
 
-function Entry({ e, onDelRule, reload, setMsg, startOpen }) {
+function Entry({ e, onDelRule, reload, startOpen }) {
   // many logins: one line each (name, state, how many rules), opened by a click or by the filter
   const [open, setOpen] = useState(startOpen);
   useEffect(() => { setOpen(startOpen); }, [startOpen]);
   const denies = e.rules.filter((r) => r.access === "deny").length;
-  const [pattern, setPattern] = useState(e.kind === "everyone" ? "" : "acme/%u/#");
+  const [pattern, setPattern] = useState(""); const [msg, setMsg] = useState(null); // the error of this entry's own form shows here
   const [access, setAccess] = useState("readwrite");
   const login = e.kind === "device" || e.kind === "wallet"; // "everyone" and "no login" have only rules
-  const addRule = async (ev) => { ev.preventDefault(); try { await api("/rules", { method: "POST", body: { who: e.name, pattern, access } }); await reload(); } catch (x) { setMsg(x); } };
+  const addRule = async (ev) => { ev.preventDefault(); try { setMsg(null); await api("/rules", { method: "POST", body: { who: e.name, pattern, access } }); setPattern(""); await reload(); } catch (x) { setMsg(x); } };
   return html`<section class=${"rounded-lg border bg-panel " + (e.disabled ? "border-bad" : "border-line")}>
     <header class=${"flex flex-wrap items-center gap-x-3 gap-y-1 px-5 py-3 md:grid md:grid-cols-[13rem_5.5rem_5.5rem_minmax(0,1fr)_auto] " + (open ? "border-b border-line" : "")}>
       <h3 class="min-w-0 font-mono text-base text-ink"><button type="button" aria-expanded=${open} onClick=${() => setOpen(!open)} title=${e.name} class="flex max-w-full items-center gap-2 text-left hover:text-accent">
@@ -457,18 +516,19 @@ function Entry({ e, onDelRule, reload, setMsg, startOpen }) {
       <span class="ml-auto whitespace-nowrap text-right text-sm text-ink-3"><span class="font-mono tabular-nums text-ink-2">${e.rules.length}</span> ${e.rules.length === 1 ? "rule" : "rules"}${denies ? html` · <span class="font-mono tabular-nums text-bad">${denies}</span> deny` : ""}</span>
     </header>
     ${open && html`<div class="px-5 py-3">
-      <table class="w-full text-sm"><tbody>
-        ${e.rules.map((r) => html`<tr key=${r.id} class="border-b border-line last:border-0">
-          <td class="w-28 py-2 pl-2"><span class=${"font-medium " + (r.access === "deny" ? "text-bad" : "text-accent")}>${r.access}</span></td>
-          <td class="py-2 text-ink"><${Topic} t=${r.pattern} /></td>
-          <td class="py-2 text-right"><button class="rounded px-2 py-1 text-sm text-ink-3 hover:text-bad" onClick=${() => onDelRule(r.id)} aria-label=${"delete rule " + r.pattern}>Delete</button></td></tr>`)}
-        ${e.rules.length === 0 && html`<tr><td class="py-2 text-ink-3" colspan="3">No rules: this login can use no topic.</td></tr>`}
-      </tbody></table>
+      <ul class="text-sm">
+        ${e.rules.map((r) => html`<li key=${r.id} class="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line py-1.5 pl-2 last:border-0">
+          <span class=${"w-24 shrink-0 font-medium " + (r.access === "deny" ? "text-bad" : "text-accent")}>${r.access}</span>
+          <span class="min-w-40 flex-1 break-all text-ink"><${Topic} t=${r.pattern} /></span>
+          <span class="ml-auto"><${Sure} quiet label="Delete" name=${"delete rule " + r.access + " " + r.pattern} ask=${r.access === "deny" ? "Delete deny rule?" : "Delete rule?"} yes="Yes, delete" onYes=${() => onDelRule(r.id)} /></span></li>`)}
+        ${e.rules.length === 0 && html`<li class="py-2 text-ink-3">No rules: this login can use no topic.</li>`}
+      </ul>
       <form onSubmit=${addRule} class="mt-3 flex flex-wrap items-center gap-2">
         <${Select} label="access" value=${access} onChange=${(x) => setAccess(x.target.value)} options=${["read", "write", "readwrite", "deny"]} />
-        <${Input} aria-label="topic filter" value=${pattern} onInput=${(x) => setPattern(x.target.value)} placeholder="topic filter: + # %u %c" class="min-w-48 flex-1 font-mono" required />
+        <${Input} aria-label="topic filter" value=${pattern} onInput=${(x) => setPattern(x.target.value)} placeholder=${e.kind === "everyone" ? "topic filter: + # %u %c" : "topic filter, e.g. acme/%u/#"} class="min-w-48 flex-1 font-mono" required />
         <${Btn} kind="ghost" type="submit">Add rule</${Btn}>
       </form>
+      ${msg && html`<div class="mt-3"><${Err} e=${msg} /></div>`}
     </div>`}
   </section>`;
 }
@@ -477,46 +537,44 @@ function Entry({ e, onDelRule, reload, setMsg, startOpen }) {
 function Clients() {
   const [q, setQ] = useState("");
   const [state, setState] = useState("");
-  const [d, err] = usePoll(() => api("/clients?limit=300&state=" + state + "&q=" + encodeURIComponent(q)), 3000, [q, state]);
+  const [d, err, , at] = usePoll(() => api("/clients?limit=300&state=" + state + "&q=" + encodeURIComponent(q)), 3000, [q, state]);
   if (err && !d) return html`<${Err} e=${err} />`;
   const tone = (l) => (l === "ok" ? "ok" : l ? "bad" : "plain");
   const stateTag = (c) => c.state === "online" ? html`<${Tag} tone="ok">online</${Tag}>` : c.state === "offline" ? html`<${Tag} tone="bad">offline</${Tag}>` : html`<${Tag}>not known</${Tag}>`;
   const earlier = d && +d.broker_connected > d.online ? +d.broker_connected - d.online : 0;
-  return html`<${Panel} title="Clients" note="Online and offline come from the broker's own connect and disconnect lines, since orbit started watching."
+  return html`<${Panel} title="Clients" updated=${at} note="Online and offline come from the broker's own connect and disconnect lines, since orbit started watching."
     right=${html`<div class="flex flex-wrap items-center gap-2">
-      <div class="flex gap-1" role="group" aria-label="state">${[["", "all"], ["online", "online"], ["offline", "offline"], ["unknown", "not known"]].map(([k, label]) => html`
-        <button key=${k} type="button" aria-pressed=${state === k} onClick=${() => setState(k)}
-          class=${"rounded border px-2.5 py-1 text-sm " + (state === k ? "border-accent font-semibold text-accent" : "border-line text-ink-2 hover:text-ink")}>${label}</button>`)}</div>
+      <${Seg} label="state" value=${state} onChange=${setState} options=${[["", "all"], ["online", "online"], ["offline", "offline"], ["unknown", "not known"]]} />
       <${Input} aria-label="filter clients" placeholder="client id or username" value=${q} onInput=${(e) => setQ(e.target.value)} class="w-56 font-mono" /></div>`}>
     <${Stale} e=${err} />
     ${!d ? html`<${Loading} />` : html`
     <p class="mb-3 text-sm text-ink-3"><span class="font-semibold text-ok">${num(d.online)} online</span> by name · broker counts ${num(d.broker_connected)} connected${earlier ? html` · ${num(earlier)} connected before orbit watched, shown as "not known" until they reconnect` : ""} · ${num(d.total)} client ids seen · showing ${d.clients.length}</p>
     ${d.clients.length === 0 ? html`<p class="text-sm text-ink-3">No client here yet.</p>` : html`
-    <div class="overflow-x-auto"><table class="w-full min-w-[860px] text-sm">
+    <div class="relative overflow-x-auto"><table class="w-full min-w-[860px] text-sm">
       <thead><tr class="border-b border-line"><${Th}>state</${Th}><${Th}>client id</${Th}><${Th}>username</${Th}><${Th}>from</${Th}><${Th}>last login</${Th}><${Th}>last topic check</${Th}><${Th} right>last seen</${Th}></tr></thead>
       <tbody>${d.clients.map((c) => html`<tr key=${c.clientid + "\u0000" + c.username} class="border-b border-line align-top last:border-0">
-        <td class="whitespace-nowrap px-3 py-2">${stateTag(c)}${c.state ? html`<div class="mt-1 text-[13px] text-ink-3">${ago(c.since)}</div>` : ""}${c.ended ? html`<div class="mt-1 max-w-44 whitespace-normal text-[13px] text-ink-3">${c.ended}</div>` : ""}</td>
+        <td class="whitespace-nowrap px-3 py-2">${stateTag(c)}${c.state ? html`<div class="mt-1 text-[13px] text-ink-3"><${Ago} t=${c.since} /></div>` : ""}${c.ended ? html`<div class="mt-1 max-w-44 whitespace-normal text-[13px] text-ink-3">${c.ended}</div>` : ""}</td>
         <td class="break-all px-3 py-2 font-mono text-ink">${c.clientid || html`<span class="text-ink-3">(empty)</span>`}</td>
-        <td class="break-all px-3 py-2 font-mono text-ink-2">${c.username || html`<span class="text-ink-3">–</span>`}</td>
-        <td class="px-3 py-2 font-mono text-xs text-ink-2">${c.addr ? html`${c.addr}<div class="mt-1 font-sans text-ink-3">MQTT ${c.mqtt || "?"} · keepalive ${c.keepalive} s</div>` : html`<span class="text-ink-3">–</span>`}</td>
-        <td class="px-3 py-2">${c.login ? html`<${Tag} tone=${tone(c.login)}>${c.login}</${Tag}><span class="ml-2 font-mono text-xs tabular-nums text-ink-3">${num(c.logins)} / ${num(c.denied)}</span>` : html`<span class="text-ink-3">–</span>`}</td>
-        <td class="px-3 py-2">${c.last_topic ? html`<span class=${"mr-2 text-xs font-medium " + (c.last_allowed ? "text-ok" : "text-bad")}>${c.last_access} ${c.last_allowed ? "allowed" : "denied"}</span><span class="text-ink-2"><${Topic} t=${c.last_topic} /></span>` : html`<span class="text-ink-3">–</span>`}</td>
-        <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${ago(c.last)}</td></tr>`)}</tbody>
+        <td class="break-all px-3 py-2 font-mono text-ink-2">${c.username || html`<span class="text-ink-3">—</span>`}</td>
+        <td class="px-3 py-2 font-mono text-xs text-ink-2">${c.addr ? html`${c.addr}<div class="mt-1 font-sans text-ink-3">MQTT ${c.mqtt || "?"} · keepalive ${c.keepalive} s</div>` : html`<span class="text-ink-3">—</span>`}</td>
+        <td class="px-3 py-2">${c.login ? html`<${Tag} tone=${tone(c.login)}>${c.login}</${Tag}><span class="ml-2 font-mono text-xs tabular-nums text-ink-3">${num(c.logins)} / ${num(c.denied)}</span>` : html`<span class="text-ink-3">—</span>`}</td>
+        <td class="px-3 py-2">${c.last_topic ? html`<span class=${"mr-2 text-xs font-medium " + (c.last_allowed ? "text-ok" : "text-bad")}>${c.last_access} ${c.last_allowed ? "allowed" : "denied"}</span><span class="text-ink-2"><${Topic} t=${c.last_topic} /></span>` : html`<span class="text-ink-3">—</span>`}</td>
+        <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3"><${Ago} t=${c.last} /></td></tr>`)}</tbody>
     </table></div>`}`}
   <//>`;
 }
 
 // ── Timings: what orbit spends its time on ─────────────────────────────────────────────────
 function Timings() {
-  const [d, err] = usePoll(() => api("/telemetry"), 5000);
+  const [d, err, , at] = usePoll(() => api("/telemetry"), 5000);
   if (err && !d) return html`<${Err} e=${err} />`;
   const f = (v) => (v >= 100 ? Math.round(v).toLocaleString() : v >= 10 ? v.toFixed(1) : v.toFixed(2));
   const slow = (v) => (v >= 100 ? "text-bad" : v >= 10 ? "text-accent" : "text-ink-2");
-  return html`<${Panel} title="Timings" note=${d ? "Since " + new Date(d.since).toLocaleString() + ". Most total time first, times in ms." : ""}>
+  return html`<${Panel} title="Timings" updated=${at} note=${d ? "Since " + new Date(d.since).toLocaleString() + ". Most total time first, times in ms." : ""}>
     <${Stale} e=${err} />
     ${!d ? html`<${Loading} />` : d.rows.length === 0 ? html`<p class="text-sm text-ink-3">Nothing timed yet.</p>` : html`
     <p class="mb-3 text-sm text-ink-3"><span class="font-mono">http POST /goauth/acl</span> is the broker asking orbit about one topic: it should stay near zero calls a minute, the ACL file answers the rest inside the broker.</p>
-    <div class="overflow-x-auto"><table class="w-full min-w-[820px] text-sm">
+    <div class="relative overflow-x-auto"><table class="w-full min-w-[820px] text-sm">
       <thead><tr class="border-b border-line"><${Th}>what</${Th}><${Th} right>calls</${Th}><${Th} right>/ min</${Th}><${Th} right>errors</${Th}><${Th} right>avg</${Th}><${Th} right>p50</${Th}><${Th} right>p95</${Th}><${Th} right>p99</${Th}><${Th} right>max</${Th}><${Th} right>total s</${Th}><${Th} right>last</${Th}></tr></thead>
       <tbody>${d.rows.map((r) => html`<tr key=${r.name} class="border-b border-line last:border-0">
         <td class="break-all px-3 py-2 font-mono text-ink">${r.name}</td>
@@ -529,19 +587,19 @@ function Timings() {
         <td class=${"px-3 py-2 text-right font-mono tabular-nums " + slow(r.p99_ms)}>${f(r.p99_ms)}</td>
         <td class=${"px-3 py-2 text-right font-mono tabular-nums " + slow(r.max_ms)}>${f(r.max_ms)}</td>
         <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${f(r.total_ms / 1000)}</td>
-        <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${ago(r.last)}</td></tr>`)}</tbody>
+        <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3"><${Ago} t=${r.last} /></td></tr>`)}</tbody>
     </table></div>`}
   <//>`;
 }
 
 // ── Rates: messages per minute per login and per topic ─────────────────────────────────────
 function Rates() {
-  const [d, err] = usePoll(() => api("/rates"), 10000);
+  const [d, err, , at] = usePoll(() => api("/rates"), 10000);
   if (err && !d) return html`<${Err} e=${err} />`;
   if (!d) return html`<${Loading} />`;
   return html`<div class="space-y-6">
     <${Stale} e=${err} />
-    <${Panel} title="Per login" note=${d.limit_per_min ? `Flagged above ${d.limit_per_min.toLocaleString()} messages a minute (ORBIT_MSG_LIMIT). Mosquitto does not enforce it.` : "Set ORBIT_MSG_LIMIT to flag logins above a number of messages a minute. Mosquitto does not enforce it."}>
+    <${Panel} title="Per login" updated=${at} note=${d.limit_per_min ? `Flagged above ${d.limit_per_min.toLocaleString()} messages a minute (ORBIT_MSG_LIMIT). Mosquitto does not enforce it.` : "Set ORBIT_MSG_LIMIT to flag logins above a number of messages a minute. Mosquitto does not enforce it."}>
       ${d.devices.length === 0 ? html`<p class="text-sm text-ink-3">No login published in the last full minute.</p>` : html`
       <table class="w-full text-sm">
         <thead><tr class="border-b border-line"><${Th}>login</${Th}><${Th} right>messages / min</${Th}><${Th} right>topics</${Th}><${Th}>limit</${Th}></tr></thead>
@@ -549,18 +607,18 @@ function Rates() {
           <td class="break-all px-3 py-2 font-mono text-ink">${x.name}</td>
           <td class=${"px-3 py-2 text-right font-mono tabular-nums " + (x.over_limit ? "text-bad" : "text-ink")}>${num(x.per_min)}</td>
           <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${x.topics}</td>
-          <td class="px-3 py-2">${x.over_limit ? html`<${Tag} tone="bad">over limit</${Tag}>` : html`<span class="text-ink-3">–</span>`}</td></tr>`)}</tbody>
+          <td class="px-3 py-2">${x.over_limit ? html`<${Tag} tone="bad">over limit</${Tag}>` : html`<span class="text-ink-3">—</span>`}</td></tr>`)}</tbody>
       </table>`}
     <//>
-    <${Panel} title="Busiest topics" note="Messages in the last full minute, from the topic watch.">
+    <${Panel} title="Busiest topics" updated=${at} note="Messages in the last full minute, from the topic watch.">
       ${d.topics.length === 0 ? html`<p class="text-sm text-ink-3">No messages in the last full minute.</p>` : html`
-      <div class="overflow-x-auto"><table class="w-full min-w-[560px] text-sm">
+      <div class="relative overflow-x-auto"><table class="w-full min-w-[560px] text-sm">
         <thead><tr class="border-b border-line"><${Th}>topic</${Th}><${Th} right>messages / min</${Th}><${Th} right>last size</${Th}><${Th} right>last</${Th}></tr></thead>
         <tbody>${d.topics.map((t) => html`<tr key=${t.topic} class="border-b border-line last:border-0">
           <td class="px-3 py-2 text-ink"><${Topic} t=${t.topic} /></td>
           <td class="px-3 py-2 text-right font-mono tabular-nums text-ink">${num(t.per_min)}</td>
           <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${t.bytes} B</td>
-          <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${ago(t.last)}</td></tr>`)}</tbody>
+          <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3"><${Ago} t=${t.last} /></td></tr>`)}</tbody>
       </table></div>`}
     <//>
   </div>`;
@@ -572,7 +630,7 @@ function Check() {
   const [out, setOut] = useState(null); const [err, setErr] = useState(null);
   const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
   const run = async (ev) => { ev.preventDefault(); try { setErr(null); setOut(await api("/check", { method: "POST", body: f })); } catch (e) { setErr(e); } };
-  return html`<${Panel} title="Would the broker allow it?" note="A dry run. Changes nothing and counts no failure.">
+  return html`<div>
     <form onSubmit=${run} class="grid gap-3 md:grid-cols-2">
       <${Input} aria-label="username" placeholder="username" value=${f.username} onInput=${set("username")} required class="font-mono" />
       <${Input} aria-label="password" placeholder="password (optional: also check the login)" type="password" value=${f.password} onInput=${set("password")} />
@@ -588,31 +646,31 @@ function Check() {
         <dd class=${"mt-1 text-xl font-semibold " + (out.allowed ? "text-ok" : "text-bad")}>${out.allowed ? "Allowed" : "Denied"}</dd>
         <dd class="mt-0.5 text-sm text-ink-3">${out.why}</dd></div>
     </dl>`}
-  <//>`;
+  </div>`;
 }
 
 // ── Topics: last message per topic ──────────────────────────────────────────────────────────
 function Topics() {
   const [q, setQ] = useState("");
   const [paused, setPaused] = useState(false);
-  const [d, err] = usePoll(() => api("/topics?limit=300&q=" + encodeURIComponent(q)), paused ? 0 : 2000, [q, paused]);
+  const [d, err, , at] = usePoll(() => api("/topics?limit=300&q=" + encodeURIComponent(q)), paused ? 0 : 2000, [q, paused]);
   if (err && !d) return html`<${Err} e=${err} />`;
   const stateTag = (t) => t.state === "stale" ? html` <${Tag} tone="bad">retained · stale</${Tag}>` : t.state === "active" ? html` <${Tag} tone="ok">retained · active</${Tag}>` : "";
-  return html`<div class="space-y-6"><${Panel} title="Topics" note="Last message on each topic, every 2 s."
+  return html`<div class="space-y-6"><${Panel} title="Topics" updated=${at} note="Last message on each topic, every 2 s."
     right=${html`<${Input} aria-label="filter topics" placeholder="filter" value=${q} onInput=${(e) => setQ(e.target.value)} class="w-48 font-mono" />
       <${Btn} kind="ghost" onClick=${() => setPaused(!paused)}>${paused ? "Resume" : "Pause"}</${Btn}>`}>
     <${Stale} e=${err} />
     ${!d ? html`<${Loading} />` : !d.watching ? html`<p class="text-sm text-accent">Not watching topics. Set ORBIT_BROKER and leave ORBIT_WATCH_TOPICS unset.</p>` : html`
-    <p class="mb-3 text-sm text-ink-3">${num(d.total)} topics · ${num(d.messages_seen)} messages since start · showing ${d.topics.length}${paused ? " · paused" : ""}</p>
-    <div class="overflow-x-auto"><table class="w-full min-w-[640px] text-sm">
+    <p class="mb-3 text-sm text-ink-3">${pl(d.total, "topic")} · ${pl(d.messages_seen, "message")} since start · showing ${d.topics.length}${paused ? " · paused" : ""}</p>
+    <div class="relative overflow-x-auto"><table class="stack w-full min-w-[640px] text-sm">
       <thead><tr class="border-b border-line"><${Th}>topic</${Th}><${Th}>payload</${Th}><${Th} right>bytes</${Th}><${Th} right>live</${Th}><${Th} right>/ min</${Th}><${Th} right>last</${Th}></tr></thead>
       <tbody>${d.topics.map((t) => html`<tr key=${t.topic} class="border-b border-line align-top last:border-0">
-        <td class="px-3 py-2 text-ink"><${Topic} t=${t.topic} />${stateTag(t)}</td>
-        <td class="min-w-48 px-3 py-2"><${Kv} text=${t.payload} /></td>
-        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${t.bytes}</td>
-        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${num(t.live)}</td>
-        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${num(t.per_min)}</td>
-        <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${ago(t.last_live || t.last)}</td></tr>`)}</tbody>
+        <td data-label="topic" class="px-3 py-2 text-ink"><${Topic} t=${t.topic} />${stateTag(t)}</td>
+        <td data-label="payload" class="min-w-48 px-3 py-2"><${Kv} text=${t.payload} /></td>
+        <td data-label="bytes" class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${t.bytes}</td>
+        <td data-label="live" class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${num(t.live)}</td>
+        <td data-label="/ min" class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${num(t.per_min)}</td>
+        <td data-label="last" class="whitespace-nowrap px-3 py-2 text-right text-ink-3"><${Ago} t=${t.last_live || t.last} /></td></tr>`)}</tbody>
     </table></div>`}
   <//><${Retained} /></div>`;
 }
@@ -621,7 +679,7 @@ function Topics() {
 function Retained() {
   const [f, setF] = useState("");
   const [state, setState] = useState("stale"); const [idle, setIdle] = useState("");
-  const [d, err, reload] = usePoll(() => api("/retained?limit=300&state=" + state + "&idle=" + idle + "&q=" + encodeURIComponent(f)), 10000, [f, state, idle]);
+  const [d, err, reload, at] = usePoll(() => api("/retained?limit=300&state=" + state + "&idle=" + idle + "&q=" + encodeURIComponent(f)), 10000, [f, state, idle]);
   const [msg, setMsg] = useState(null); const [busy, setBusy] = useState(false);
   const clear = async (dry) => {
     setMsg(null); setBusy(true);
@@ -634,11 +692,9 @@ function Retained() {
     } catch (e) { setMsg(e); } finally { setBusy(false); }
   };
   if (err && !d) return html`<${Err} e=${err} />`;
-  return html`<${Panel} title="Retained" note=${d ? `Stale = stored, with no live message in the ${d.watching_for || "–"} orbit has watched. "Silent" counts from the topic's last live message and survives restarts.` : ""}
+  return html`<${Panel} title="Retained" updated=${at} note=${d ? `Stale = stored, with no live message in the ${d.watching_for || "—"} orbit has watched. "Silent" counts from the topic's last live message and survives restarts.` : ""}
     right=${html`<div class="flex flex-wrap items-center gap-2">
-      <div class="flex gap-1" role="group" aria-label="retained state">${[["stale", "stale"], ["active", "active"], ["", "all"]].map(([k, label]) => html`
-        <button key=${k} type="button" aria-pressed=${state === k} onClick=${() => setState(k)}
-          class=${"rounded border px-2.5 py-1 text-sm " + (state === k ? "border-accent font-semibold text-accent" : "border-line text-ink-2 hover:text-ink")}>${label}</button>`)}</div>
+      <${Seg} label="retained state" value=${state} onChange=${setState} options=${[["stale", "stale"], ["active", "active"], ["", "all"]]} />
       <select aria-label="silent for at least" value=${idle} onChange=${(e) => setIdle(e.target.value)} class="rounded border border-line bg-panel px-2 py-1 text-sm text-ink">
         ${[["", "any age"], ["1h", "silent ≥ 1 h"], ["12h", "silent ≥ 12 h"], ["1d", "silent ≥ 1 day"], ["7d", "silent ≥ 7 days"], ["30d", "silent ≥ 30 days"]].map(([k, label]) => html`<option key=${k} value=${k}>${label}</option>`)}</select>
       <${Input} aria-label="retained filter" placeholder="claude/# or text" value=${f} onInput=${(e) => setF(e.target.value)} class="w-48 font-mono" />
@@ -651,14 +707,14 @@ function Retained() {
       <button key=${r.root} type="button" onClick=${() => setF(r.root + "/#")} class="rounded border border-line px-2 py-1 text-left text-xs hover:border-accent">
         <span class="font-mono text-ink">${r.root}/#</span> <span class="ml-1 text-ink-3">${num(r.stored)}</span>${r.stale ? html`<span class="text-ink-3"> · </span><span class="text-bad">${num(r.stale)} stale</span>` : ""}</button>`)}</div>
     ${d.topics.length === 0 ? html`<p class="text-sm text-ink-3">None.</p>` : html`
-    <div class="overflow-x-auto"><table class="w-full min-w-[640px] text-sm">
+    <div class="relative overflow-x-auto"><table class="stack w-full min-w-[640px] text-sm">
       <thead><tr class="border-b border-line"><${Th}>topic</${Th}><${Th}>stored payload</${Th}><${Th} right>bytes</${Th}><${Th} right>live since watch</${Th}><${Th} right>last message</${Th}></tr></thead>
       <tbody>${d.topics.map((t) => html`<tr key=${t.topic} class="border-b border-line align-top last:border-0">
-        <td class="px-3 py-2 text-ink"><${Topic} t=${t.topic} /></td>
-        <td class="min-w-48 px-3 py-2"><${Kv} text=${t.payload} /></td>
-        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${t.bytes}</td>
-        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${num(t.live)}</td>
-        <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3" title=${t.last_seen ? new Date(t.last_seen).toLocaleString() : ""}>${t.last_seen ? ago(t.last_seen) : t.known_since ? "none since " + ago(t.known_since) : "–"}</td></tr>`)}</tbody>
+        <td data-label="topic" class="px-3 py-2 text-ink"><${Topic} t=${t.topic} /></td>
+        <td data-label="stored payload" class="min-w-48 px-3 py-2"><${Kv} text=${t.payload} /></td>
+        <td data-label="bytes" class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${t.bytes}</td>
+        <td data-label="live since watch" class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${num(t.live)}</td>
+        <td data-label="last message" class="whitespace-nowrap px-3 py-2 text-right text-ink-3" title=${t.last_seen ? new Date(t.last_seen).toLocaleString() : ""}>${t.last_seen ? ago(t.last_seen) : t.known_since ? "none since " + ago(t.known_since) : "—"}</td></tr>`)}</tbody>
     </table></div>`}`}
   <//>`;
 }
@@ -666,9 +722,12 @@ function Retained() {
 // ── MCP: tokens for agents, OAuth grants, and every call ────────────────────────────────────
 const SCOPES = [["users", "devices & passwords"], ["acl", "topic rules"]];
 function Mcp() {
-  const [list, err, reload] = usePoll(() => api("/mcp/tokens"), 10000);
+  const [list, err, reload, at] = usePoll(() => api("/mcp/tokens"), 10000);
   const [filter, setFilter] = useState("");
-  const [calls, callErr] = usePoll(() => api("/mcp/calls?limit=200&token=" + encodeURIComponent(filter)), 5000, [filter]);
+  const [calls, callErr, , callsAt] = usePoll(() => api("/mcp/calls?limit=200&token=" + encodeURIComponent(filter)), 5000, [filter]);
+  const [only, setOnly] = useState(""); const [more, setMore] = useState(50); const [openArgs, setOpenArgs] = useState("");
+  const refused = (c) => c.status >= 400, failed = (c) => c.status < 400 && c.tool_error;
+  const seen = (calls || []).filter((c) => only === "refused" ? refused(c) : only === "errors" ? failed(c) : true);
   const [name, setName] = useState(""); const [sc, setSc] = useState({ users: false, acl: false });
   const [shown, setShown] = useState(null); const [msg, setMsg] = useState(null); const [busy, setBusy] = useState(false);
   const act = (fn) => async (...a) => { try { setMsg(null); await fn(...a); await reload(); } catch (e) { setMsg(e); } };
@@ -696,38 +755,43 @@ function Mcp() {
       </div>`}
       <div class="mt-3"><${Err} e=${msg} /></div>
     <//>
-    <${Panel} title="Tokens and grants" note="Grants come from OAuth (claude.ai connectors): an admin allowed them on the consent page. Off = 401 at once.">
+    <${Panel} title="Tokens and grants" updated=${at} note="Grants come from OAuth (claude.ai connectors): an admin allowed them on the consent page. Off = 401 at once.">
       <${Stale} e=${list && err} />
       ${!list ? (err ? html`<${Err} e=${err} />` : html`<${Loading} />`) : list.length === 0 ? html`<p class="text-sm text-ink-3">No tokens yet. Environment tokens (ORBIT_MCP_TOKEN) do not show here; their calls do.</p>` : html`
-      <div class="overflow-x-auto"><table class="w-full min-w-[720px] text-sm">
+      <div class="relative overflow-x-auto"><table class="w-full min-w-[720px] text-sm">
         <thead><tr class="border-b border-line"><${Th}>name</${Th}><${Th}>kind</${Th}><${Th}>may change</${Th}><${Th} right>calls</${Th}><${Th} right>last used</${Th}><${Th}></${Th}></tr></thead>
         <tbody>${list.map((t) => html`<tr key=${t.name} class="border-b border-line align-top last:border-0">
           <td class="break-words px-3 py-2 font-mono text-ink">${t.name}${t.disabled && html` <${Tag} tone="bad">off</${Tag}>`}</td>
           <td class="px-3 py-2 text-ink-2">${t.kind === "oauth" ? "OAuth grant" : "token"}</td>
           <td class="px-3 py-2">${t.scopes.length ? html`<span class="flex flex-wrap gap-1">${t.scopes.map((x) => html`<${Tag} key=${x} tone="accent">${x}</${Tag}>`)}</span>` : html`<span class="text-ink-3">read only</span>`}</td>
           <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${num(t.calls)}</td>
-          <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${t.last_used ? ago(t.last_used * 1000) : "never"}</td>
+          <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${when(t.last_used)}</td>
           <td class="px-3 py-2"><span class="flex justify-end gap-2">
             <${Btn} kind="ghost" onClick=${() => setFilter(t.name)}>Calls</${Btn}>
             <${Btn} kind="ghost" onClick=${() => toggle(t)}>${t.disabled ? "Turn on" : "Turn off"}</${Btn}>
             <${Btn} kind="danger" onClick=${() => remove(t)}>Remove</${Btn}></span></td></tr>`)}</tbody>
       </table></div>`}
     <//>
-    <${Panel} title="Call history" note="Every MCP call and every refused one: who, from where, which tool, the arguments (passwords masked), the answer."
-      right=${html`<${Input} aria-label="filter by token" placeholder="token name" value=${filter} onInput=${(e) => setFilter(e.target.value)} class="w-48 font-mono" />
+    <${Panel} title="Call history" updated=${callsAt} note="Every MCP call and every refused one: who, from where, which tool, the arguments (passwords masked), the answer. Click the arguments to open them."
+      right=${html`<${Seg} label="which calls" value=${only} onChange=${(k) => { setOnly(k); setMore(50); }} options=${[["", "all"], ["refused", "refused"], ["errors", "errors"]]} />
+        <${Input} aria-label="filter by token" placeholder="token name" value=${filter} onInput=${(e) => setFilter(e.target.value)} class="w-48 font-mono" />
         ${filter && html`<${Btn} kind="ghost" onClick=${() => setFilter("")}>All</${Btn}>`}`}>
       <${Stale} e=${calls && callErr} />
-      ${!calls ? (callErr ? html`<${Err} e=${callErr} />` : html`<${Loading} />`) : calls.length === 0 ? html`<p class="text-sm text-ink-3">No calls${filter ? " from " + filter : ""} yet.</p>` : html`
-      <div class="overflow-x-auto"><table class="w-full min-w-[860px] text-sm">
+      ${!calls ? (callErr ? html`<${Err} e=${callErr} />` : html`<${Loading} />`) : seen.length === 0 ? html`<p class="text-sm text-ink-3">No ${only === "refused" ? "refused calls" : only === "errors" ? "tool errors" : "calls"}${filter ? " from " + filter : ""}${only ? " in the last " + pl(calls.length, "call") : " yet"}.</p>` : html`
+      <p class="mb-3 text-sm text-ink-3">showing ${Math.min(more, seen.length)} of ${num(seen.length)}${only ? " · " + calls.filter(refused).length + " refused · " + calls.filter(failed).length + " tool errors in the last " + pl(calls.length, "call") : ""}</p>
+      <div class="relative overflow-x-auto"><table class="w-full min-w-[860px] text-sm">
         <thead><tr class="border-b border-line"><${Th}>when</${Th}><${Th}>token</${Th}><${Th}>from</${Th}><${Th}>call</${Th}><${Th}>arguments</${Th}><${Th}>answer</${Th}></tr></thead>
-        <tbody>${calls.map((c, i) => html`<tr key=${c.t + ":" + i} class="border-b border-line align-top last:border-0">
-          <td class="whitespace-nowrap px-3 py-2 text-ink-3" title=${new Date(c.t).toLocaleString()}>${ago(c.t)}</td>
+        <tbody>${seen.slice(0, more).map((c) => { const k = c.t + "|" + c.token + "|" + (c.tool || c.method); const open = openArgs === k; return html`<tr key=${k} class="border-b border-line align-top last:border-0">
+          <td class="whitespace-nowrap px-3 py-2 text-ink-3"><${Ago} t=${c.t} /></td>
           <td class="break-words px-3 py-2 font-mono text-ink-2">${c.token}</td>
           <td class="whitespace-nowrap px-3 py-2 font-mono text-ink-3">${c.ip}</td>
           <td class="whitespace-nowrap px-3 py-2 font-mono text-ink">${c.tool || c.method}</td>
-          <td class="min-w-48 px-3 py-2"><${Kv} text=${c.args} empty=${c.tool ? "no arguments" : "–"} /></td>
-          <td class="whitespace-nowrap px-3 py-2">${c.status >= 400 ? html`<${Tag} tone="bad">${c.status === 401 ? "refused" : c.status}</${Tag}>` : c.tool_error ? html`<${Tag} tone="bad">tool error</${Tag}>` : html`<${Tag} tone="ok">ok · ${c.ms} ms</${Tag}>`}</td></tr>`)}</tbody>
-      </table></div>`}
+          <td class="w-full max-w-0 px-3 py-1">${!c.args || c.args === "{}" ? html`<span class="block py-1 text-ink-3">${c.tool ? "no arguments" : "—"}</span>` : html`
+            <button type="button" aria-expanded=${open} onClick=${() => setOpenArgs(open ? "" : k)} title=${open ? "close" : "open the arguments"}
+              class=${"block min-h-7 w-full rounded py-1 text-left hover:text-ink " + (open ? "" : "truncate font-mono text-[13px] text-ink-2")}>${open ? html`<${Kv} text=${c.args} />` : c.args}</button>`}</td>
+          <td class="whitespace-nowrap px-3 py-2">${c.status >= 400 ? html`<${Tag} tone="bad">${c.status === 401 ? "refused" : c.status}</${Tag}>` : c.tool_error ? html`<${Tag} tone="bad">tool error</${Tag}>` : html`<${Tag} tone="ok">ok · ${c.ms} ms</${Tag}>`}</td></tr>`; })}</tbody>
+      </table></div>
+      ${seen.length > more && html`<div class="mt-4"><${Btn} kind="ghost" onClick=${() => setMore(more + 50)}>Show 50 more</${Btn}></div>`}`}
     <//>
   </div>`;
 }
@@ -741,14 +805,14 @@ function Config() {
   const about = ab ? [
     ["version", "v" + ab.version],
     ["commit", ab.commit],
-    ["built", ab.built || "–"],
+    ["built", ab.built || "—"],
     ["runtime", ab.go + " · PocketBase " + (ab.pocketbase || "?")],
-    ["running since", new Date(ab.started).toLocaleString() + " (" + ago(Date.now() - ab.uptime_s * 1000) + ")"],
+    ["running since", new Date(ab.started).toLocaleString() + " (" + rel(Date.now() - ab.uptime_s * 1000) + ")"],
   ] : [];
   const o = c.orbit;
   const rows = [
     ["login methods", "password" + (o.web3 ? " + web3 wallet" : " (web3 off)")],
-    ["web3 sign-in text", o.web3 ? `"${o.login_domain}"` : "–"],
+    ["web3 sign-in text", o.web3 ? `"${o.login_domain}"` : "—"],
     ["wrong logins before lockout", o.wrong_logins_per_minute + " per minute per username"],
     ["MCP env tokens", [o.mcp_env_token && "ORBIT_MCP_TOKEN (every scope)", o.mcp_env_read && "ORBIT_MCP_TOKEN_READONLY"].filter(Boolean).join(" + ") || "none (tokens from the MCP tab only)"],
     ["MCP OAuth (claude.ai)", o.public_url ? "on, issuer " + o.public_url : "off: set ORBIT_PUBLIC_URL"],

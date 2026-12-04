@@ -25,6 +25,10 @@ type RetainedReport struct {
 	Bytes       int       `json:"bytes"` // payload bytes of the stored messages (each cut at 256 in Topics)
 	Topics      []Topic   `json:"topics"`
 	Roots       []Root    `json:"roots"` // stored messages by first two topic levels, most first
+	// Scanned: with an MQTT filter orbit asks the broker for exactly that filter, so the list is
+	// complete (the broker cuts the first burst on # at its queue limit). ScanNote says when it is not.
+	Scanned  int    `json:"scanned"`
+	ScanNote string `json:"scan_note,omitempty"`
 }
 
 // Root counts stored messages under the first two topic levels.
@@ -50,8 +54,9 @@ func match(filter, topic string) bool {
 // live message orbit ever saw on the topic, or from when orbit first knew the topic. These times
 // are kept in the database, so idle works across restarts.
 func (h *Hub) Retained(filter, state string, idle time.Duration, limit int) RetainedReport {
+	sc := h.scanRetained(filter)
 	h.mu.Lock()
-	r := RetainedReport{Watching: h.WatchTopics && h.connected.Load(), WatchSince: h.watchAt}
+	r := RetainedReport{Watching: h.WatchTopics && h.connected.Load(), WatchSince: h.watchAt, Scanned: sc.n, ScanNote: sc.note}
 	roots := map[string]*Root{}
 	now := time.Now()
 	for _, t := range h.topics {
@@ -172,6 +177,7 @@ func (h *Hub) ClearRetained(filter, state string, idle time.Duration, max int, d
 		}
 		h.mu.Unlock()
 	}
+	h.forgetScans()
 	return out, nil
 }
 

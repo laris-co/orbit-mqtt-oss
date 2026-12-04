@@ -341,7 +341,7 @@ func New(app core.App, hub *stats.Hub, sc Scopes) *mcp.Server {
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "retained_list",
-		Description: "Retained messages the broker stores, as orbit has seen them: stale (no live message on the topic since orbit started watching, watching_for ago) or active, counts per topic root, and the topics. Mosquitto keeps no date for a retained message. Each topic has last_seen (the last live message orbit ever saw, kept in its database), known_since and idle_seconds; idle=12h lists only those silent that long. filter: an MQTT filter (claude/#) or a substring."},
+		Description: "Retained messages the broker stores, as orbit has seen them: stale (no live message on the topic since orbit started watching, watching_for ago) or active, counts per topic root, and the topics. Mosquitto keeps no date for a retained message. Each topic has last_seen (the last live message orbit ever saw, kept in its database), known_since and idle_seconds; idle=12h lists only those silent that long. filter: an MQTT filter (claude/#) or a substring. With an MQTT filter orbit asks the broker for that filter alone, so the list is complete (scanned = how many the broker sent; scan_note says when it may be cut); with a substring or no filter it is what orbit saw on #, which the broker cuts at its queue limit."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in retainedIn) (*mcp.CallToolResult, stats.RetainedReport, error) {
 			if hub == nil {
 				return nil, stats.RetainedReport{}, fmt.Errorf("retained messages live in the running server: use MCP over HTTP (/mcp)")
