@@ -1,9 +1,12 @@
 # Build the images and push them to ghcr.io/<owner>/<repo>/{orbit,broker,kong,telegraf}.
-# Runs on a version tag (v1.2.3) or by hand, not on every push.
+# Runs on a version tag (v1.2.3), by hand, and in the public repo on every push to main that touches an
+# image, so :latest (what deploy/digitalocean/install.sh pulls) always matches main.
 name: images
 on:
   push:
     tags: ["v*"]
+    branches: [main]
+    paths: [orbit/**, mosquitto/**, kong/**, telegraf/**, .github/workflows/images.yml]
   workflow_dispatch:
 
 permissions:
@@ -12,6 +15,7 @@ permissions:
 
 jobs:
   build:
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' || github.repository == 'laris-co/orbit-mqtt-oss'
     runs-on: ubuntu-latest
     strategy:
       matrix:

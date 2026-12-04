@@ -1,0 +1,12 @@
+# HTTPS for Orbit with a free Let's Encrypt certificate, made and renewed by Caddy.
+# ORBIT_DOMAIN must point at this droplet (an A record) before the first start.
+{$ORBIT_DOMAIN} {
+	# MQTT over secure WebSocket: wss://<domain>/mqtt, straight to Mosquitto
+	handle /mqtt* {
+		reverse_proxy broker:8083
+	}
+	# everything else: kong (admin /_/, web UI /orbit, API /api, MCP /mcp)
+	handle {
+		reverse_proxy kong:8000
+	}
+}

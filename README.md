@@ -160,6 +160,47 @@ there are no per-device bytes.
 
 Mosquitto has no per-client message rate limit.
 
+## One-command install (DigitalOcean droplet or any Ubuntu server)
+
+On a fresh Ubuntu 22.04 or 24.04 box, as root:
+
+```
+curl -fsSL https://raw.githubusercontent.com/laris-co/orbit-mqtt-oss/main/deploy/digitalocean/install.sh | bash
+```
+
+It installs Docker if missing, puts the stack in `/opt/orbit`, writes `.env` with random secrets (MCP token,
+telegraf password), pulls the prebuilt images, starts everything with host metrics on, makes the first
+admin (`/opt/orbit/admin.txt`), and prints the addresses. Running it again upgrades the images and keeps
+the data, `.env` and the admin.
+
+For HTTPS, point a domain's A record at the server first, then pass it in. Caddy gets a Let's Encrypt
+certificate and serves the admin, web UI and MCP on `https://<domain>` and MQTT over WSS on
+`wss://<domain>/mqtt`. Kong's plain HTTP port then listens on 127.0.0.1 only.
+
+```
+curl -fsSL https://raw.githubusercontent.com/laris-co/orbit-mqtt-oss/main/deploy/digitalocean/install.sh \
+  | ORBIT_DOMAIN=mqtt.example.com ORBIT_ADMIN_EMAIL=you@example.com bash
+```
+
+Without a domain the admin is plain HTTP on port 8084, so passwords cross the network unencrypted. Use it
+for a trial, or reach the admin through `ssh -L 8084:127.0.0.1:8084 root@<ip>` and open `http://localhost:8084`
+(passkeys work on `localhost`).
+
+**New droplet in one step** (`doctl`, the DigitalOcean CLI). `deploy/digitalocean/cloud-init.yml` runs
+the installer on first boot:
+
+```
+doctl compute droplet create orbit --region sgp1 --size s-1vcpu-1gb --image ubuntu-24-04-x64 \
+  --ssh-keys <your-key-id> --user-data-file deploy/digitalocean/cloud-init.yml --wait
+ssh root@<droplet-ip> 'cat /opt/orbit/admin.txt; tail -20 /var/log/orbit-install.log'
+```
+
+In the web console, paste the same file into Create Droplet, Advanced options, Add initialization scripts.
+Set `ORBIT_DOMAIN=` inside it for HTTPS. 1 GB of RAM is enough: the whole stack uses about 350 MB.
+
+Open these ports in the droplet's Cloud Firewall: 22, 1883 (MQTT), 8083 (WebSocket), and 8084, or 80 and 443
+with a domain. App Platform does not fit: MQTT needs raw TCP.
+
 ## Behind Cloudflare (WSS on 443)
 
 Cloudflare proxies WebSockets on 443, not raw MQTT TCP (that needs Spectrum). A proxied record pointing at

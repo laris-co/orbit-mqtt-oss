@@ -1,0 +1,29 @@
+# Added on top of docker-compose.yml when ORBIT_DOMAIN is set:
+#   docker compose -f docker-compose.yml -f compose.https.yml up -d
+# Caddy takes 80 and 443 and gets the certificate; kong's plain HTTP port stays on 127.0.0.1.
+services:
+  kong:
+    environment:
+      # rate limits by the visitor: Caddy sets X-Forwarded-For; kong is reachable only from Caddy
+      # and 127.0.0.1, so trusting the header is safe here
+      KONG_TRUSTED_IPS: "0.0.0.0/0,::/0"
+      KONG_REAL_IP_HEADER: X-Forwarded-For
+      KONG_REAL_IP_RECURSIVE: "on"
+
+  caddy:
+    image: caddy:2.8
+    restart: unless-stopped
+    depends_on: [kong, broker]
+    environment:
+      ORBIT_DOMAIN: ${ORBIT_DOMAIN:?set ORBIT_DOMAIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  caddy-data:
+  caddy-config:

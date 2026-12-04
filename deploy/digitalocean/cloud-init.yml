@@ -1,0 +1,8 @@
+#cloud-config
+# Orbit MQTT on a new DigitalOcean droplet. Paste this into Create Droplet -> Advanced options ->
+# Add initialization scripts (user data), or pass it to doctl with --user-data-file.
+# For HTTPS, set ORBIT_DOMAIN below and point the domain's A record at the droplet once it has an IP;
+# Caddy retries the certificate until the record resolves.
+# When the droplet is up: ssh root@<ip> 'cat /opt/orbit/admin.txt; tail -20 /var/log/orbit-install.log'
+runcmd:
+  - [bash, -c, "curl -fsSL https://raw.githubusercontent.com/laris-co/orbit-mqtt-oss/main/deploy/digitalocean/install.sh | ORBIT_DOMAIN= ORBIT_ADMIN_EMAIL= bash > /var/log/orbit-install.log 2>&1"]
