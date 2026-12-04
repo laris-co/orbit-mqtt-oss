@@ -3,6 +3,10 @@
 // Two transports, same tools:
 //   - HTTP  POST /mcp  (streamable HTTP, stateless: no session, every POST stands alone, plain JSON
 //     answers), only when ORBIT_MCP_TOKEN is set; every request must carry "Authorization: Bearer <token>".
+//     ORBIT_MCP_TOKEN_READONLY (optional) is a second token that sees only the read tools: orbit_list,
+//     orbit_stats, orbit_clients, orbit_topics, orbit_rates and acl_check without a password.
+//     Every HTTP call is logged (tool, token kind, client IP, answer; never a password): PocketBase
+//     admin, Logs, filter "mcp".
 //   - stdio  `orbit mcp`, for an agent on the same machine as pb_data.
 //
 // Every tool goes through the same store functions as the CLI. No tool ever returns a password hash;
@@ -16,6 +20,8 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
+	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/pocketbase/pocketbase/core"
@@ -104,7 +110,35 @@ type okOut struct {
 
 // New builds the MCP server over an Orbit app. hub is nil when there is no running server to ask
 // (stdio `orbit mcp` is its own process), and then orbit_stats says so.
-func New(app core.App, hub *stats.Hub) *mcp.Server {
+// Scopes is what a token may change on top of reading. The full env token and stdio have both.
+type Scopes struct {
+	Users bool // devices, wallets, passwords, enable/disable; acl_check with a password
+	ACL   bool // topic rules
+}
+
+// Full is every scope.
+var Full = Scopes{Users: true, ACL: true}
+
+// ScopesOf maps stored scope names.
+func ScopesOf(names []string) Scopes {
+	var sc Scopes
+	for _, n := range names {
+		switch n {
+		case store.ScopeUsers:
+			sc.Users = true
+		case store.ScopeACL:
+			sc.ACL = true
+		}
+	}
+	return sc
+}
+
+// Settings is what orbit_config answers (set once at start by main); nil = not available.
+var Settings any
+
+// New builds the server for one set of scopes. Every server has the read tools; acl_check takes a
+// password only with the users scope (otherwise a read token could test passwords).
+func New(app core.App, hub *stats.Hub, sc Scopes) *mcp.Server {
 	msgLimit, _ := strconv.ParseInt(os.Getenv("ORBIT_MSG_LIMIT"), 10, 64)
 	s := mcp.NewServer(&mcp.Implementation{Name: "orbit", Version: Version}, nil)
 
@@ -114,29 +148,20 @@ func New(app core.App, hub *stats.Hub) *mcp.Server {
 			return nil, listOut{Entries: e}, err
 		})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "device_add",
-		Description: "Create a password device, or give an existing one a new password. Returns the password once."},
-		func(ctx context.Context, _ *mcp.CallToolRequest, in deviceAddIn) (*mcp.CallToolResult, deviceAddOut, error) {
-			pw := store.NewPassword()
-			if err := store.SetDevice(app, in.Username, pw, in.Note, in.Superuser); err != nil {
-				return nil, deviceAddOut{}, err
-			}
-			return nil, deviceAddOut{Username: in.Username, Password: pw}, nil
-		})
+	if sc.Users {
+		addUserTools(s, app)
+	}
+	if sc.ACL {
+		addRuleTools(s, app)
+	}
 
-	mcp.AddTool(s, &mcp.Tool{Name: "device_remove", Description: "Remove a password device and its rules."},
-		func(ctx context.Context, _ *mcp.CallToolRequest, in nameIn) (*mcp.CallToolResult, okOut, error) {
-			return nil, okOut{true}, store.Remove(app, store.Devices, in.Name)
-		})
-
-	mcp.AddTool(s, &mcp.Tool{Name: "user_enable",
-		Description: "Turn a device or wallet on or off. Off = its logins are refused within 60 s; its rules stay."},
-		func(ctx context.Context, _ *mcp.CallToolRequest, in enableIn) (*mcp.CallToolResult, okOut, error) {
-			col := store.Devices
-			if web3.IsAddress(in.Name) {
-				col = store.Wallets
+	mcp.AddTool(s, &mcp.Tool{Name: "orbit_config",
+		Description: "Orbit's settings as read from the environment at start (secrets only as on/off). Read-only: settings change by editing .env and restarting."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, any, error) {
+			if Settings == nil {
+				return nil, nil, fmt.Errorf("settings live in the running server: use MCP over HTTP (/mcp)")
 			}
-			return nil, okOut{true}, store.SetDisabled(app, col, in.Name, !in.Enabled)
+			return nil, Settings, nil
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "orbit_stats",
@@ -148,32 +173,12 @@ func New(app core.App, hub *stats.Hub) *mcp.Server {
 			return nil, hub.Snapshot(), nil
 		})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "wallet_add", Description: "Whitelist a wallet for web3 login."},
-		func(ctx context.Context, _ *mcp.CallToolRequest, in walletAddIn) (*mcp.CallToolResult, okOut, error) {
-			if !web3.IsAddress(in.Address) {
-				return nil, okOut{}, fmt.Errorf("not a wallet address: %s", in.Address)
-			}
-			return nil, okOut{true}, store.SetWallet(app, in.Address, in.Note)
-		})
-
-	mcp.AddTool(s, &mcp.Tool{Name: "wallet_remove", Description: "Remove a wallet from the whitelist, with its rules."},
-		func(ctx context.Context, _ *mcp.CallToolRequest, in nameIn) (*mcp.CallToolResult, okOut, error) {
-			return nil, okOut{true}, store.Remove(app, store.Wallets, in.Name)
-		})
-
-	mcp.AddTool(s, &mcp.Tool{Name: "rule_add", Description: "Add a topic rule. deny wins over every allow."},
-		func(ctx context.Context, _ *mcp.CallToolRequest, in ruleAddIn) (*mcp.CallToolResult, okOut, error) {
-			return nil, okOut{true}, store.AddRule(app, in.Who, in.Pattern, acl.Access(in.Access))
-		})
-
-	mcp.AddTool(s, &mcp.Tool{Name: "rule_remove", Description: "Remove a topic rule by id."},
-		func(ctx context.Context, _ *mcp.CallToolRequest, in idIn) (*mcp.CallToolResult, okOut, error) {
-			return nil, okOut{true}, store.Remove(app, store.Rules, in.ID)
-		})
-
 	mcp.AddTool(s, &mcp.Tool{Name: "acl_check",
 		Description: "Dry run of what the broker decides: with a password, is the login good; and may this username + client id use this topic. Changes nothing, counts no failure."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in checkIn) (*mcp.CallToolResult, checkOut, error) {
+			if !sc.Users && in.Password != "" {
+				return nil, checkOut{}, fmt.Errorf("this token has no users scope, so it cannot test passwords: leave password empty")
+			}
 			out, err := admin.Check(app, hub, in)
 			return nil, out, err
 		})
@@ -217,23 +222,115 @@ func New(app core.App, hub *stats.Hub) *mcp.Server {
 	return s
 }
 
-// HTTPHandler serves the tools over streamable HTTP behind a bearer token.
-func HTTPHandler(app core.App, hub *stats.Hub, token string) http.Handler {
-	server := New(app, hub)
-	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
-		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
-	want := []byte("Bearer " + token)
+// addUserTools adds the tools that change devices and wallets (scope users).
+func addUserTools(s *mcp.Server, app core.App) {
+	mcp.AddTool(s, &mcp.Tool{Name: "device_add",
+		Description: "Create a password device, or give an existing one a new password. Returns the password once."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in deviceAddIn) (*mcp.CallToolResult, deviceAddOut, error) {
+			pw := store.NewPassword()
+			if err := store.SetDevice(app, in.Username, pw, in.Note, in.Superuser); err != nil {
+				return nil, deviceAddOut{}, err
+			}
+			return nil, deviceAddOut{Username: in.Username, Password: pw}, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "device_remove", Description: "Remove a password device and its rules."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in nameIn) (*mcp.CallToolResult, okOut, error) {
+			return nil, okOut{true}, store.Remove(app, store.Devices, in.Name)
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "user_enable",
+		Description: "Turn a device or wallet on or off. Off = its logins are refused within 60 s; its rules stay."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in enableIn) (*mcp.CallToolResult, okOut, error) {
+			col := store.Devices
+			if web3.IsAddress(in.Name) {
+				col = store.Wallets
+			}
+			return nil, okOut{true}, store.SetDisabled(app, col, in.Name, !in.Enabled)
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "wallet_add", Description: "Whitelist a wallet for web3 login."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in walletAddIn) (*mcp.CallToolResult, okOut, error) {
+			if !web3.IsAddress(in.Address) {
+				return nil, okOut{}, fmt.Errorf("not a wallet address: %s", in.Address)
+			}
+			return nil, okOut{true}, store.SetWallet(app, in.Address, in.Note)
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "wallet_remove", Description: "Remove a wallet from the whitelist, with its rules."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in nameIn) (*mcp.CallToolResult, okOut, error) {
+			return nil, okOut{true}, store.Remove(app, store.Wallets, in.Name)
+		})
+
+}
+
+// addRuleTools adds the tools that change topic rules (scope acl).
+func addRuleTools(s *mcp.Server, app core.App) {
+	mcp.AddTool(s, &mcp.Tool{Name: "rule_add", Description: "Add a topic rule. deny wins over every allow."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in ruleAddIn) (*mcp.CallToolResult, okOut, error) {
+			return nil, okOut{true}, store.AddRule(app, in.Who, in.Pattern, acl.Access(in.Access))
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "rule_remove", Description: "Remove a topic rule by id."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in idIn) (*mcp.CallToolResult, okOut, error) {
+			return nil, okOut{true}, store.Remove(app, store.Rules, in.ID)
+		})
+}
+
+// Auth is how /mcp decides who is calling.
+type Auth struct {
+	EnvToken   string // ORBIT_MCP_TOKEN: every scope ("" = none)
+	EnvRead    string // ORBIT_MCP_TOKEN_READONLY: read only ("" = none)
+	ResourceMD string // OAuth protected-resource metadata URL for the 401 answer ("" = OAuth off)
+}
+
+// HTTPHandler serves the tools over streamable HTTP. A caller is the env full token, the env read
+// token, or a token from the UI / an OAuth grant (by its SHA-256 in data.db), each with its scopes.
+// Every call and every refusal goes to the MCP call log.
+func HTTPHandler(app core.App, hub *stats.Hub, auth Auth) http.Handler {
+	opts := &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}
+	var mu sync.Mutex
+	handlers := map[Scopes]http.Handler{}
+	handlerFor := func(sc Scopes) http.Handler {
+		mu.Lock()
+		defer mu.Unlock()
+		if h, ok := handlers[sc]; ok {
+			return h
+		}
+		srv := New(app, hub, sc)
+		h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, opts)
+		handlers[sc] = h
+		return h
+	}
+	wantFull := []byte("Bearer " + auth.EnvToken)
+	wantRead := []byte("Bearer " + auth.EnvRead)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got := []byte(r.Header.Get("Authorization"))
-		if subtle.ConstantTimeCompare(got, want) != 1 {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		got := r.Header.Get("Authorization")
+		isFull := auth.EnvToken != "" && subtle.ConstantTimeCompare([]byte(got), wantFull) == 1
+		isRead := auth.EnvRead != "" && subtle.ConstantTimeCompare([]byte(got), wantRead) == 1
+		switch {
+		case isFull:
+			serveLogged(app, handlerFor(Full), "env:full", w, r)
+			return
+		case isRead:
+			serveLogged(app, handlerFor(Scopes{}), "env:read", w, r)
 			return
 		}
-		h.ServeHTTP(w, r)
+		if tok, ok := strings.CutPrefix(got, "Bearer "); ok && tok != "" {
+			if t, found := store.FindMCPToken(app, tok); found {
+				serveLogged(app, handlerFor(ScopesOf(t.Scopes)), t.Name, w, r)
+				return
+			}
+		}
+		logRefused(app, r)
+		if auth.ResourceMD != "" {
+			w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+auth.ResourceMD+`"`)
+		}
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
 	})
 }
 
 // RunStdio serves the tools on stdin/stdout until the client goes away.
 func RunStdio(ctx context.Context, app core.App) error {
-	return New(app, nil).Run(ctx, &mcp.StdioTransport{})
+	return New(app, nil, Full).Run(ctx, &mcp.StdioTransport{})
 }

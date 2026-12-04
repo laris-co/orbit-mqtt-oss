@@ -45,7 +45,10 @@ services:
       ORBIT_PASSKEY_ORIGINS: ${ORBIT_PASSKEY_ORIGINS:-}
       ORBIT_WEB3: ${ORBIT_WEB3:-0}                  # phase 1: off. 1 = wallet logins on
       ORBIT_LOGIN_DOMAIN: ${ORBIT_LOGIN_DOMAIN:-}   # first line devices sign, "<domain> login"
-      ORBIT_MCP_TOKEN: ${ORBIT_MCP_TOKEN:-}         # 32+ chars turns on POST /mcp; empty = off
+      ORBIT_MCP_TOKEN: ${ORBIT_MCP_TOKEN:-}         # optional: 32+ chars, every MCP scope; or make tokens in /orbit#mcp
+      ORBIT_MCP_TOKEN_READONLY: ${ORBIT_MCP_TOKEN_READONLY:-}  # optional: 32+ chars, read-only MCP
+      ORBIT_PUBLIC_URL: ${ORBIT_PUBLIC_URL:-}       # https://host people use; set = OAuth for MCP (claude.ai connectors)
+      ORBIT_MCP_LOG_DAYS: ${ORBIT_MCP_LOG_DAYS:-30} # MCP call history kept
       ORBIT_LOGIN_FAILS: ${ORBIT_LOGIN_FAILS:-10}   # wrong logins per username per minute, then refused
       ORBIT_BROKER: tcp://broker:1883               # orbit reads $SYS here for orbit_stats traffic
       ORBIT_METRICS_PASSWORD: ${ORBIT_METRICS_PASSWORD:-}  # 16+ chars = the telegraf login; empty = none
@@ -65,7 +68,7 @@ services:
     restart: unless-stopped
     user: "telegraf:${DOCKER_GID:-0}"            # the socket's group: stat -c %g /var/run/docker.sock
     environment:
-      ORBIT_METRICS_PASSWORD: ${ORBIT_METRICS_PASSWORD:?set ORBIT_METRICS_PASSWORD (16+ chars) in .env}
+      ORBIT_METRICS_PASSWORD: ${ORBIT_METRICS_PASSWORD:-}   # 16+ chars in .env; orbit refuses telegraf without it
       ORBIT_METRICS_CONTAINERS: ${ORBIT_METRICS_CONTAINERS:-orbit*}
       HOST_PROC: /hostfs/proc
       HOST_SYS: /hostfs/sys

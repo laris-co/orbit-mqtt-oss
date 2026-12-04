@@ -94,7 +94,9 @@ type Settings struct {
 	Web3            bool   `json:"web3"`
 	LoginDomain     string `json:"login_domain"`
 	WrongLoginsMin  int    `json:"wrong_logins_per_minute"`
-	MCP             bool   `json:"mcp_http"`
+	MCPEnvToken     bool   `json:"mcp_env_token"` // ORBIT_MCP_TOKEN set (every scope)
+	MCPEnvRead      bool   `json:"mcp_env_read"`  // ORBIT_MCP_TOKEN_READONLY set
+	PublicURL       string `json:"public_url"`    // ORBIT_PUBLIC_URL; set = OAuth for MCP on
 	Broker          string `json:"broker"`
 	WatchTopics     bool   `json:"watch_topics"`
 	PasskeyRPID     string `json:"passkey_rp_id"`
@@ -110,6 +112,7 @@ func Routes(se *core.ServeEvent, hub *stats.Hub, settings Settings) {
 	g.Bind(apis.RequireSuperuserAuth())
 
 	g.GET("/stats", func(e *core.RequestEvent) error { return e.JSON(200, hub.Snapshot()) })
+	mcpRoutes(g, app)
 
 	g.GET("/list", func(e *core.RequestEvent) error {
 		l, err := store.List(app)

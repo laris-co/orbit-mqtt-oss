@@ -79,9 +79,35 @@ Any EVM chain's keys work: nothing here talks to a chain.
 
 ## MCP
 
-Set `ORBIT_MCP_TOKEN` (32+ characters) and agents can call `POST /mcp` with
-`Authorization: Bearer <token>`. The HTTP transport is stateless: no session, every POST stands alone,
-plain JSON answers. `orbit mcp` serves the same tools over stdio.
+Agents call `POST /mcp` with `Authorization: Bearer <token>`. The HTTP transport is stateless: no
+session, every POST stands alone, plain JSON answers. `orbit mcp` serves the same tools over stdio
+(inside the container, no token).
+
+**Who gets a token, and what it may do**
+
+```
+ admin signs in at /_/ (passkey) ──► /orbit#mcp ──► "Make token": name + scopes ──► shown once
+     Claude Code:  claude mcp add --transport http orbit https://<host>/mcp --header "Authorization: Bearer <token>"
+
+ claude.ai connector ──► https://<host>/mcp ──► 401 + resource metadata ──► OAuth 2.1
+     dynamic registration ──► /oauth/authorize: consent page, an admin signed in at /_/ picks scopes
+     ──► code + PKCE (S256) ──► access token (1 h) + refresh token (30 d, rotated on every use)
+```
+
+| scope | tools |
+|---|---|
+| (every token) | `orbit_list`, `orbit_stats`, `orbit_clients`, `orbit_topics`, `orbit_rates`, `orbit_config`, `acl_check` without a password |
+| `users` | `device_add`, `device_remove`, `user_enable`, `wallet_add`, `wallet_remove`, `acl_check` with a password |
+| `acl` | `rule_add`, `rule_remove` |
+
+- Tokens and OAuth grants sit in one list in the MCP tab: kind, scopes, calls, last use. Off or removed
+  = 401 at once. Orbit keeps only a token's SHA-256. No MCP tool can make a token.
+- Every call is logged (token, client IP, tool, arguments with passwords masked, answer, time), refused
+  calls too. The MCP tab shows the history, filterable by token. Kept `ORBIT_MCP_LOG_DAYS` (30) days.
+- OAuth is on when `ORBIT_PUBLIC_URL` is set. Public clients only, PKCE S256 required, redirect URIs
+  https (or http on localhost), each code once within 10 minutes.
+- `ORBIT_MCP_TOKEN` (every scope) and `ORBIT_MCP_TOKEN_READONLY` are optional fixed tokens from the
+  environment, for scripts; their calls are logged as `env:full` and `env:read`.
 
 | tool | what it does |
 |---|---|
@@ -95,6 +121,7 @@ plain JSON answers. `orbit mcp` serves the same tools over stdio.
 | `orbit_clients` | client ids seen through auth: username, last login answer, counts, last topic checked (HTTP only) |
 | `orbit_topics` | topics seen, last payload, size, count, messages in the last minute (HTTP only) |
 | `orbit_rates` | messages per minute per login and the busiest topics; flags logins over `ORBIT_MSG_LIMIT` (HTTP only) |
+| `orbit_config` | orbit's settings from the environment, secrets only as on/off (HTTP only) |
 
 `GET /api/orbit/stats` returns the same numbers with a PocketBase superuser token.
 
@@ -168,14 +195,16 @@ On a fresh Ubuntu 22.04 or 24.04 box, as root:
 curl -fsSL https://raw.githubusercontent.com/laris-co/orbit-mqtt-oss/main/deploy/digitalocean/install.sh | bash
 ```
 
-It installs Docker if missing, puts the stack in `/opt/orbit`, writes `.env` with random secrets (MCP token,
+It installs Docker if missing, puts the stack in `/opt/orbit`, writes `.env` with random secrets (the
 telegraf password), pulls the prebuilt images, starts everything with host metrics on, makes the first
 admin (`/opt/orbit/admin.txt`), and prints the addresses. Running it again upgrades the images and keeps
 the data, `.env` and the admin.
 
 For HTTPS, point a domain's A record at the server first, then pass it in. Caddy gets a Let's Encrypt
 certificate and serves the admin, web UI and MCP on `https://<domain>` and MQTT over WSS on
-`wss://<domain>/mqtt`. Kong's plain HTTP port then listens on 127.0.0.1 only.
+`wss://<domain>/mqtt`. Kong's plain HTTP port then listens on 127.0.0.1 only. MCP OAuth is on
+(`ORBIT_PUBLIC_URL`), so a claude.ai connector can point at `https://<domain>/mcp`. Without a domain
+there is no fixed MCP token: make one in the MCP tab over an ssh tunnel.
 
 ```
 curl -fsSL https://raw.githubusercontent.com/laris-co/orbit-mqtt-oss/main/deploy/digitalocean/install.sh \
@@ -228,7 +257,10 @@ it is not lowered for them: a v3.1.1 device asking for more than the maximum is 
 | `ORBIT_HTTP_PORT` | `8084` | host port for admin `/_/`, API, MCP (through kong) |
 | `ORBIT_WEB3` | `0` | `1` turns on wallet logins |
 | `ORBIT_LOGIN_DOMAIN` | `orbit` | first line of the signed web3 login |
-| `ORBIT_MCP_TOKEN` | empty | 32+ chars turns on MCP over HTTP |
+| `ORBIT_MCP_TOKEN` | empty | optional fixed MCP token, 32+ chars, every scope |
+| `ORBIT_MCP_TOKEN_READONLY` | empty | optional fixed MCP token, 32+ chars, read only |
+| `ORBIT_PUBLIC_URL` | empty | the https address people use; set = OAuth for MCP (claude.ai connectors) |
+| `ORBIT_MCP_LOG_DAYS` | 30 | MCP call history kept |
 | `ORBIT_PASSKEY_RP_ID` | empty | host name for fingerprint (passkey) sign-in to `/_/` |
 | `ORBIT_PASSKEY_ORIGINS` | empty | its full origin, e.g. `https://mqtt.example.com` |
 | `ORBIT_LOGIN_FAILS` | `10` | wrong logins per username per minute before a lockout |

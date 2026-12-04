@@ -34,6 +34,7 @@ import (
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/acl"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/admin"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/mcpserver"
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/oauth"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/ratelimit"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/stats"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/store"
@@ -93,6 +94,9 @@ func main() {
 		if err := store.EnsureMetrics(e.App); err != nil {
 			return err
 		}
+		if err := store.EnsureMCP(e.App); err != nil {
+			return err
+		}
 		// PocketBase's own per-IP limits for /api (admin login, records). Kong limits /, too.
 		if st := e.App.Settings(); !st.RateLimits.Enabled {
 			st.RateLimits.Enabled = true
@@ -110,12 +114,26 @@ func main() {
 		se.Router.POST("/goauth/user", mqtt.user)
 		se.Router.POST("/goauth/superuser", mqtt.superuser)
 		se.Router.POST("/goauth/acl", mqtt.acl)
-		// MCP for agents, only with a token. Kong passes /mcp through; the token is the gate.
-		if tok := os.Getenv("ORBIT_MCP_TOKEN"); len(tok) >= 32 {
-			se.Router.Any("/mcp", apis.WrapStdHandler(mcpserver.HTTPHandler(se.App, hub, tok)))
-		} else if tok != "" {
-			se.App.Logger().Warn("ORBIT_MCP_TOKEN shorter than 32 characters: /mcp is off")
+		// MCP for agents. /mcp answers only to a token: ORBIT_MCP_TOKEN (every scope),
+		// ORBIT_MCP_TOKEN_READONLY (read only), a token made in the web UI, or an OAuth grant
+		// (ORBIT_PUBLIC_URL set). With none of them every call gets 401.
+		envTok, envRead := os.Getenv("ORBIT_MCP_TOKEN"), os.Getenv("ORBIT_MCP_TOKEN_READONLY")
+		if envTok != "" && len(envTok) < 32 {
+			se.App.Logger().Warn("ORBIT_MCP_TOKEN shorter than 32 characters: ignored")
+			envTok = ""
 		}
+		if envRead != "" && (len(envRead) < 32 || envRead == envTok) {
+			se.App.Logger().Warn("ORBIT_MCP_TOKEN_READONLY must be 32+ characters and differ from ORBIT_MCP_TOKEN: ignored")
+			envRead = ""
+		}
+		mcpAuth := mcpserver.Auth{EnvToken: envTok, EnvRead: envRead}
+		publicURL := strings.TrimRight(os.Getenv("ORBIT_PUBLIC_URL"), "/")
+		if publicURL != "" {
+			o := oauth.New(publicURL)
+			o.Routes(se)
+			mcpAuth.ResourceMD = o.ResourceMetadataURL()
+		}
+		se.Router.Any("/mcp", apis.WrapStdHandler(mcpserver.HTTPHandler(se.App, hub, mcpAuth)))
 		// The web UI (/orbit) and its API (/api/orbit/*, superusers only).
 		brokerURL := os.Getenv("ORBIT_BROKER")
 		msgLimit, _ := strconv.ParseInt(os.Getenv("ORBIT_MSG_LIMIT"), 10, 64)
@@ -124,12 +142,14 @@ func main() {
 		if confDir == "" {
 			confDir = "/etc/orbit/broker"
 		}
-		admin.Routes(se, hub, admin.Settings{
+		settings := admin.Settings{
 			Web3: web3On, LoginDomain: web3.Domain, WrongLoginsMin: maxFails,
-			MCP: len(os.Getenv("ORBIT_MCP_TOKEN")) >= 32, Broker: brokerURL, WatchTopics: hub.WatchTopics,
+			MCPEnvToken: envTok != "", MCPEnvRead: envRead != "", PublicURL: publicURL, Broker: brokerURL, WatchTopics: hub.WatchTopics,
 			PasskeyRPID: os.Getenv("ORBIT_PASSKEY_RP_ID"), AuthLog: logAuth, BrokerConfigDir: confDir,
 			MsgLimit: msgLimit,
-		})
+		}
+		admin.Routes(se, hub, settings)
+		mcpserver.Settings = settings
 		webui.Routes(se)
 		// ORBIT_BROKER=tcp://broker:1883 turns on traffic numbers; empty = off.
 		if url := brokerURL; url != "" {
@@ -137,6 +157,7 @@ func main() {
 			hub.LogResources(5*time.Minute, func(f string, a ...any) { se.App.Logger().Info(fmt.Sprintf(f, a...)) })
 			keepMetrics(se.App, hub)
 		}
+		pruneMCPCalls(se.App)
 		return se.Next()
 	})
 
@@ -448,6 +469,22 @@ func listCmd(app *pocketbase.PocketBase) *cobra.Command {
 			return nil
 		},
 	}
+}
+
+// pruneMCPCalls drops MCP call log rows older than ORBIT_MCP_LOG_DAYS (default 30), hourly.
+func pruneMCPCalls(app core.App) {
+	days, _ := strconv.Atoi(os.Getenv("ORBIT_MCP_LOG_DAYS"))
+	if days <= 0 {
+		days = 30
+	}
+	go func() {
+		for {
+			if err := store.PruneMCPCalls(app, time.Duration(days)*24*time.Hour); err != nil {
+				app.Logger().Warn("mcp: call log prune failed", "err", err)
+			}
+			time.Sleep(time.Hour)
+		}
+	}()
 }
 
 // keepMetrics stores each finished minute of CPU and memory in data.db and drops minutes older

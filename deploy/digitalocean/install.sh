@@ -68,10 +68,11 @@ if [ ! -f .env ]; then
       echo "ORBIT_HTTP_PORT=127.0.0.1:8084"
       echo "ORBIT_PASSKEY_RP_ID=$DOMAIN"
       echo "ORBIT_PASSKEY_ORIGINS=https://$DOMAIN"
+      echo "# OAuth for MCP: claude.ai connectors sign in at https://$DOMAIN/mcp"
+      echo "ORBIT_PUBLIC_URL=https://$DOMAIN"
     else
       echo "ORBIT_HTTP_PORT=${ORBIT_HTTP_PORT:-8084}"
     fi
-    echo "ORBIT_MCP_TOKEN=$(rand 48)"
     echo "ORBIT_METRICS_PASSWORD=$(rand 32)"
     echo "ORBIT_METRICS_CONTAINERS=orbit-*"
     echo "DOCKER_GID=$sock_gid"
@@ -127,7 +128,7 @@ cat <<MSG
   Web UI      $WEB/orbit
   MQTT        mqtt://$IP:$MQTT_PORT
   WebSocket   ws://$IP:$WS_PORT$( [ -n "$DOMAIN" ] && printf '\n  Secure WS   wss://%s/mqtt' "$DOMAIN")
-  MCP         $WEB/mcp       Bearer token: ORBIT_MCP_TOKEN in $DIR/.env
+  MCP         $WEB/mcp       tokens: web UI, MCP tab$( [ -n "$DOMAIN" ] && printf "; claude.ai connector: add %s/mcp (OAuth)" "$WEB")
 
   First device:
     cd $DIR && docker compose -p orbit exec orbit orbit device add sensor1 "first device"

@@ -133,6 +133,24 @@ const Tag = ({ children, tone = "plain" }) => {
 };
 // a poll that failed after a good read keeps the old numbers on screen and says so
 const Stale = ({ e }) => e && html`<p role="status" class="mb-4 rounded-md border border-bad px-3 py-2 text-sm text-bad">Update failed: ${e.message || String(e)} Showing the last good reading.</p>`;
+// JSON objects as key value pairs (call arguments, topic payloads); anything else as text
+const Kv = ({ text, empty = "–" }) => {
+  let v; try { v = JSON.parse(text); } catch { v = undefined; }
+  if (!text) return html`<span class="text-ink-3">${empty}</span>`;
+  if (!v || typeof v !== "object" || Array.isArray(v)) return html`<span class="[overflow-wrap:anywhere] font-mono text-ink-2">${text}</span>`;
+  const keys = Object.keys(v);
+  if (keys.length === 0) return html`<span class="text-ink-3">${empty}</span>`;
+  return html`<dl class="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 font-mono text-[13px]">${keys.map((k) => html`
+    <dt key=${"k" + k} class="text-ink-3">${k}</dt>
+    <dd key=${"v" + k} class="[overflow-wrap:anywhere] text-ink">${typeof v[k] === "string" ? v[k] : JSON.stringify(v[k])}</dd>`)}</dl>`;
+};
+// "orbit-test-broker-1" -> "broker": drop the compose project prefix all names share and the replica number
+const shortNames = (names) => {
+  const parts = names.map((n) => n.replace(/-\d+$/, "").split("-"));
+  let k = 0;
+  while (parts.length > 1 && parts.every((p) => p.length > k + 1 && p[k] === parts[0][k])) k++;
+  return Object.fromEntries(names.map((n, i) => [n, parts[i].slice(k).join("-") || n]));
+};
 const Loading = () => html`<p class="text-sm text-ink-3">Loading…</p>`;
 const Th = ({ children, right }) => html`<th class=${"px-3 py-2 text-sm font-medium text-ink-3 " + (right ? "text-right" : "text-left")}>${children}</th>`;
 
@@ -152,6 +170,7 @@ function Usage() {
   const { host, containers } = d.now;
   if (!host && containers.length === 0) return html`<p class="text-sm text-ink-3">No readings. Start the telegraf service (docker compose --profile metrics up -d) to see CPU and memory here.</p>`;
   const H = d.history.host;
+  const short = shortNames(containers.map((u) => u.name));
   return html`<div class="space-y-4">
     <${Stale} e=${err} />
     <div role="group" aria-label="history range" class="flex gap-1">
@@ -176,7 +195,7 @@ function Usage() {
     ${containers.length > 0 && html`<div class="overflow-x-auto"><table class="w-full min-w-[640px] text-sm">
       <thead><tr class="border-b border-line"><${Th}>container</${Th}><${Th} right>CPU</${Th}><${Th}>last hour</${Th}><${Th} right>memory</${Th}><${Th}>last hour</${Th}></tr></thead>
       <tbody>${containers.map((u) => html`<tr key=${u.name} class="border-b border-line last:border-0">
-        <td class="px-3 py-2 font-mono text-ink">${u.name}</td>
+        <td class="px-3 py-2" title=${u.name}><span class="font-medium text-ink">${short[u.name]}</span><span class="block font-mono text-xs text-ink-3">${u.name}</span></td>
         <td class="px-3 py-2 text-right font-mono tabular-nums text-ink">${u.cpu_percent.toFixed(1)}%</td>
         <td class="px-3 py-2"><${Spark} points=${d.history[u.name]} k="cpu" /></td>
         <td class="px-3 py-2 text-right font-mono tabular-nums text-ink">${Math.round(u.mem_mb).toLocaleString()} MB</td>
@@ -395,13 +414,82 @@ function Topics() {
       <thead><tr class="border-b border-line"><${Th}>topic</${Th}><${Th}>payload</${Th}><${Th} right>bytes</${Th}><${Th} right>count</${Th}><${Th} right>/ min</${Th}><${Th} right>last</${Th}></tr></thead>
       <tbody>${d.topics.map((t) => html`<tr key=${t.topic} class="border-b border-line align-top last:border-0">
         <td class="break-all px-3 py-2 font-mono text-ink">${t.topic}${t.retained && html` <${Tag} tone="accent">retained</${Tag}>`}</td>
-        <td class="break-all px-3 py-2 font-mono text-ink-2">${t.payload}</td>
+        <td class="min-w-48 px-3 py-2"><${Kv} text=${t.payload} /></td>
         <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${t.bytes}</td>
         <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${num(t.count)}</td>
         <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${num(t.per_min)}</td>
         <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${ago(t.last)}</td></tr>`)}</tbody>
     </table></div>`}
   <//>`;
+}
+
+// ── MCP: tokens for agents, OAuth grants, and every call ────────────────────────────────────
+const SCOPES = [["users", "devices & passwords"], ["acl", "topic rules"]];
+function Mcp() {
+  const [list, err, reload] = usePoll(() => api("/mcp/tokens"), 10000);
+  const [filter, setFilter] = useState("");
+  const [calls, callErr] = usePoll(() => api("/mcp/calls?limit=200&token=" + encodeURIComponent(filter)), 5000, [filter]);
+  const [name, setName] = useState(""); const [sc, setSc] = useState({ users: false, acl: false });
+  const [shown, setShown] = useState(null); const [msg, setMsg] = useState(null); const [busy, setBusy] = useState(false);
+  const act = (fn) => async (...a) => { try { setMsg(null); await fn(...a); await reload(); } catch (e) { setMsg(e); } };
+  const add = act(async (ev) => { ev.preventDefault(); setBusy(true); try {
+    const r = await api("/mcp/tokens", { method: "POST", body: { name: name.trim(), scopes: Object.keys(sc).filter((k) => sc[k]) } });
+    setShown(r); setName(""); setSc({ users: false, acl: false }); } finally { setBusy(false); } });
+  const toggle = act((t) => api("/mcp/tokens/enable", { method: "POST", body: { name: t.name, enabled: t.disabled } }));
+  const remove = act((t) => confirm(`Remove ${t.name}? Agents using it get 401 at once.`) && api("/mcp/tokens/" + encodeURIComponent(t.name), { method: "DELETE" }));
+  const insecure = location.protocol === "http:" && !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+  const url = location.origin + "/mcp";
+  return html`<div class="space-y-6">
+    <${Panel} title="New token" note="For Claude Code, scripts, any client that takes a header. Every token can read; tick what it may change.">
+      ${insecure && html`<p class="mb-4 rounded-md border border-bad px-3 py-2 text-sm text-bad">This page is plain HTTP: a token would cross the network unencrypted. Use HTTPS (set ORBIT_DOMAIN in the installer) or an ssh tunnel to localhost.</p>`}
+      <form onSubmit=${add} class="flex flex-wrap items-center gap-x-4 gap-y-2">
+        <${Input} aria-label="token name" placeholder="name, e.g. laptop claude code" value=${name} onInput=${(e) => setName(e.target.value)} required class="w-64" />
+        ${SCOPES.map(([k, l]) => html`<label key=${k} for=${"sc-" + k} class="flex items-center gap-2 text-sm text-ink-2"><input id=${"sc-" + k} type="checkbox" checked=${sc[k]} onChange=${(e) => setSc({ ...sc, [k]: e.target.checked })} /> ${l}</label>`)}
+        <${Btn} type="submit" disabled=${busy}>${busy ? "Making…" : "Make token"}</${Btn}>
+      </form>
+      ${shown && html`<div class="mt-4 space-y-3 rounded-md border border-ok p-4">
+        <p class="text-sm text-ok">Token <b class="font-mono">${shown.name}</b>. Copy it now: it is shown once, Orbit keeps only its hash.</p>
+        <div class="flex flex-wrap items-center gap-2"><code class="select-all break-all rounded bg-raise px-3 py-1.5 font-mono text-sm text-ink">${shown.token}</code>
+          <${CopyBtn} text=${shown.token} /><${Btn} kind="ghost" onClick=${() => setShown(null)}>Done</${Btn}></div>
+        <p class="text-sm text-ink-3">Claude Code:</p>
+        <pre class="overflow-x-auto rounded-md border border-line bg-paper p-3 font-mono text-[13px] text-ink-2">claude mcp add --transport http orbit ${url} --header "Authorization: Bearer ${shown.token}"</pre>
+      </div>`}
+      <div class="mt-3"><${Err} e=${msg} /></div>
+    <//>
+    <${Panel} title="Tokens and grants" note="Grants come from OAuth (claude.ai connectors): an admin allowed them on the consent page. Off = 401 at once.">
+      <${Stale} e=${list && err} />
+      ${!list ? (err ? html`<${Err} e=${err} />` : html`<${Loading} />`) : list.length === 0 ? html`<p class="text-sm text-ink-3">No tokens yet. Environment tokens (ORBIT_MCP_TOKEN) do not show here; their calls do.</p>` : html`
+      <div class="overflow-x-auto"><table class="w-full min-w-[720px] text-sm">
+        <thead><tr class="border-b border-line"><${Th}>name</${Th}><${Th}>kind</${Th}><${Th}>may change</${Th}><${Th} right>calls</${Th}><${Th} right>last used</${Th}><${Th}></${Th}></tr></thead>
+        <tbody>${list.map((t) => html`<tr key=${t.name} class="border-b border-line align-top last:border-0">
+          <td class="break-words px-3 py-2 font-mono text-ink">${t.name}${t.disabled && html` <${Tag} tone="bad">off</${Tag}>`}</td>
+          <td class="px-3 py-2 text-ink-2">${t.kind === "oauth" ? "OAuth grant" : "token"}</td>
+          <td class="px-3 py-2">${t.scopes.length ? html`<span class="flex flex-wrap gap-1">${t.scopes.map((x) => html`<${Tag} key=${x} tone="accent">${x}</${Tag}>`)}</span>` : html`<span class="text-ink-3">read only</span>`}</td>
+          <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${num(t.calls)}</td>
+          <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${t.last_used ? ago(t.last_used * 1000) : "never"}</td>
+          <td class="px-3 py-2"><span class="flex justify-end gap-2">
+            <${Btn} kind="ghost" onClick=${() => setFilter(t.name)}>Calls</${Btn}>
+            <${Btn} kind="ghost" onClick=${() => toggle(t)}>${t.disabled ? "Turn on" : "Turn off"}</${Btn}>
+            <${Btn} kind="danger" onClick=${() => remove(t)}>Remove</${Btn}></span></td></tr>`)}</tbody>
+      </table></div>`}
+    <//>
+    <${Panel} title="Call history" note="Every MCP call and every refused one: who, from where, which tool, the arguments (passwords masked), the answer."
+      right=${html`<${Input} aria-label="filter by token" placeholder="token name" value=${filter} onInput=${(e) => setFilter(e.target.value)} class="w-48 font-mono" />
+        ${filter && html`<${Btn} kind="ghost" onClick=${() => setFilter("")}>All</${Btn}>`}`}>
+      <${Stale} e=${calls && callErr} />
+      ${!calls ? (callErr ? html`<${Err} e=${callErr} />` : html`<${Loading} />`) : calls.length === 0 ? html`<p class="text-sm text-ink-3">No calls${filter ? " from " + filter : ""} yet.</p>` : html`
+      <div class="overflow-x-auto"><table class="w-full min-w-[860px] text-sm">
+        <thead><tr class="border-b border-line"><${Th}>when</${Th}><${Th}>token</${Th}><${Th}>from</${Th}><${Th}>call</${Th}><${Th}>arguments</${Th}><${Th}>answer</${Th}></tr></thead>
+        <tbody>${calls.map((c, i) => html`<tr key=${c.t + ":" + i} class="border-b border-line align-top last:border-0">
+          <td class="whitespace-nowrap px-3 py-2 text-ink-3" title=${new Date(c.t).toLocaleString()}>${ago(c.t)}</td>
+          <td class="break-words px-3 py-2 font-mono text-ink-2">${c.token}</td>
+          <td class="whitespace-nowrap px-3 py-2 font-mono text-ink-3">${c.ip}</td>
+          <td class="whitespace-nowrap px-3 py-2 font-mono text-ink">${c.tool || c.method}</td>
+          <td class="min-w-48 px-3 py-2"><${Kv} text=${c.args} empty=${c.tool ? "no arguments" : "–"} /></td>
+          <td class="whitespace-nowrap px-3 py-2">${c.status >= 400 ? html`<${Tag} tone="bad">${c.status === 401 ? "refused" : c.status}</${Tag}>` : c.tool_error ? html`<${Tag} tone="bad">tool error</${Tag}>` : html`<${Tag} tone="ok">ok · ${c.ms} ms</${Tag}>`}</td></tr>`)}</tbody>
+      </table></div>`}
+    <//>
+  </div>`;
 }
 
 // ── Config ──────────────────────────────────────────────────────────────────────────────────
@@ -414,7 +502,8 @@ function Config() {
     ["login methods", "password" + (o.web3 ? " + web3 wallet" : " (web3 off)")],
     ["web3 sign-in text", o.web3 ? `"${o.login_domain}"` : "–"],
     ["wrong logins before lockout", o.wrong_logins_per_minute + " per minute per username"],
-    ["MCP over HTTP (/mcp)", o.mcp_http ? "on (token set)" : "off"],
+    ["MCP env tokens", [o.mcp_env_token && "ORBIT_MCP_TOKEN (every scope)", o.mcp_env_read && "ORBIT_MCP_TOKEN_READONLY"].filter(Boolean).join(" + ") || "none (tokens from the MCP tab only)"],
+    ["MCP OAuth (claude.ai)", o.public_url ? "on, issuer " + o.public_url : "off: set ORBIT_PUBLIC_URL"],
     ["broker for stats", o.broker || "not set"],
     ["topic watching", o.watch_topics ? "on" : "off"],
     ["passkey host", o.passkey_rp_id || "localhost"],
@@ -438,12 +527,17 @@ function Config() {
 // ── shell: side rail on wide screens, a tab row on phones; one column for every view ────────
 const TABS = [
   ["overview", "Overview", Overview], ["clients", "Clients", Clients], ["topics", "Topics", Topics], ["rates", "Rates", Rates],
-  ["devices", "Devices & rules", Devices], ["check", "Topic check", Check], ["config", "Config", Config],
+  ["devices", "Devices & rules", Devices], ["check", "Topic check", Check], ["mcp", "MCP", Mcp], ["config", "Config", Config],
 ];
 const pick = () => (TABS.some(([k]) => k === location.hash.slice(1)) ? location.hash.slice(1) : "overview");
 function App() {
   const [tab, setTab] = useState(pick);
   useEffect(() => { const f = () => setTab(pick()); addEventListener("hashchange", f); return () => removeEventListener("hashchange", f); }, []);
+  // phones: the tab row scrolls sideways; bring the current one into view
+  useEffect(() => { requestAnimationFrame(() => {
+    const a = document.querySelector('nav a[aria-current="page"]'), nav = a && a.parentElement;
+    if (nav && nav.scrollWidth > nav.clientWidth) nav.scrollLeft = a.offsetLeft - (nav.clientWidth - a.offsetWidth) / 2;
+  }); }, [tab]);
   if (!token()) return html`<main class="grid min-h-dvh place-items-center px-4">
     <div class="w-full max-w-sm rounded-lg border border-line bg-panel p-8">
       <h1 class="text-xl font-semibold text-ink">Orbit MQTT</h1>
@@ -453,10 +547,10 @@ function App() {
   const [, label, View] = TABS.find(([k]) => k === tab);
   return html`<div class="min-h-dvh lg:grid lg:grid-cols-[14rem_minmax(0,1fr)]">
     <aside class="flex flex-col border-b border-line bg-panel lg:sticky lg:top-0 lg:h-dvh lg:border-b-0 lg:border-r">
-      <div class="flex items-center gap-3 px-5 py-4">
+      <a href="#overview" aria-label="Orbit MQTT, home (Overview)" class="group mx-2 mt-2 mb-1 flex items-center gap-3 rounded-md px-3 py-2 transition-colors duration-150 hover:bg-raise">
         <span aria-hidden="true" class="h-2.5 w-2.5 shrink-0 rounded-full bg-accent"></span>
-        <div class="min-w-0"><p class="font-semibold text-ink">Orbit MQTT</p><p class="truncate font-mono text-xs text-ink-3">${location.host}</p></div>
-      </div>
+        <span class="min-w-0"><span class="block font-semibold text-ink">Orbit MQTT</span><span class="block truncate font-mono text-xs text-ink-3 group-hover:text-ink-2">${location.host}</span></span>
+      </a>
       <nav aria-label="sections" class="flex gap-1 overflow-x-auto px-3 pb-3 lg:flex-col lg:overflow-visible">
         ${TABS.map(([k, l]) => html`<a key=${k} href=${"#" + k} aria-current=${tab === k ? "page" : undefined}
           class=${"flex items-center gap-2.5 whitespace-nowrap rounded-md border px-3 py-2 text-sm transition-colors duration-150 " + (tab === k ? "border-line bg-raise font-semibold text-ink" : "border-transparent text-ink-2 hover:bg-raise hover:text-ink")}>
