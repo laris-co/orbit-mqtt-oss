@@ -299,3 +299,35 @@ diff -ruN a/go-auth.go b/go-auth.go
  }
  
  func authAclCheck(clientid, username, topic string, acc int) (bool, error) {
+diff -ruN a/auth-plugin.c b/auth-plugin.c
+--- a/auth-plugin.c	2026-12-04 19:14:33
++++ b/auth-plugin.c	2026-12-04 19:14:33
+@@ -1,6 +1,7 @@
+ #include <string.h>
+ #include <stdlib.h>
+ #include <stdio.h>
++#include <time.h>
+ #include <errno.h>
+ 
+ #include <mosquitto_broker.h>
+@@ -122,6 +123,20 @@
+     const char* username = mosquitto_client_username(client);
+     const char* topic = msg->topic;
+   #endif
++  if (clientid != NULL && username == NULL && topic != NULL && access >= 1) {
++    /* Orbit: a session with no username can only come from before logins were required (a
++     * mosquitto.db carried over from an anonymous broker). Every message it is subscribed to
++     * asks here: one ghost subscribed to # printed the error below for every message
++     * (2026-12-04, about 110 lines a second). Refuse it as before, but say so once a minute, by name. */
++    static time_t orbit_null_user_said = 0;
++    time_t orbit_now = time(NULL);
++    if (orbit_now - orbit_null_user_said >= 60) {
++      orbit_null_user_said = orbit_now;
++      printf("error: client id \"%s\" has a session with no username (made before logins were required); its ACL checks are refused. Clear it: connect once with this client id and a clean session.\n", clientid);
++      fflush(stdout);
++    }
++    return MOSQ_ERR_ACL_DENIED;
++  }
+   if (clientid == NULL || username == NULL || topic == NULL || access < 1) {
+     printf("error: received null username, clientid or topic, or access is equal or less than 0 for acl check\n");
+     fflush(stdout);
