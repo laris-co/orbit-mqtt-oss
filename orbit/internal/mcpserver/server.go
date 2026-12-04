@@ -14,6 +14,8 @@ import (
 	"crypto/subtle"
 	"fmt"
 	"net/http"
+	"os"
+	"strconv"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/pocketbase/pocketbase/core"
@@ -103,6 +105,7 @@ type okOut struct {
 // New builds the MCP server over an Orbit app. hub is nil when there is no running server to ask
 // (stdio `orbit mcp` is its own process), and then orbit_stats says so.
 func New(app core.App, hub *stats.Hub) *mcp.Server {
+	msgLimit, _ := strconv.ParseInt(os.Getenv("ORBIT_MSG_LIMIT"), 10, 64)
 	s := mcp.NewServer(&mcp.Implementation{Name: "orbit", Version: Version}, nil)
 
 	mcp.AddTool(s, &mcp.Tool{Name: "orbit_list", Description: "List devices, wallets and their topic rules."},
@@ -186,6 +189,16 @@ func New(app core.App, hub *stats.Hub) *mcp.Server {
 				c = []stats.Client{}
 			}
 			return nil, clientsOut{c, total}, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "orbit_rates",
+		Description: "Messages per minute (last full minute): the busiest topics, and per login summed over the topics its write rules cover. over_limit flags logins above ORBIT_MSG_LIMIT; Mosquitto does not enforce it."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, admin.RatesOut, error) {
+			if hub == nil {
+				return nil, admin.RatesOut{}, fmt.Errorf("rates live in the running server: use MCP over HTTP (/mcp)")
+			}
+			r, err := admin.Rates(app, hub, msgLimit)
+			return nil, r, err
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "orbit_topics",

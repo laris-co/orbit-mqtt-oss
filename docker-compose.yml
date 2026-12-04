@@ -49,6 +49,8 @@ services:
       ORBIT_LOGIN_FAILS: ${ORBIT_LOGIN_FAILS:-10}   # wrong logins per username per minute, then refused
       ORBIT_BROKER: tcp://broker:1883               # orbit reads $SYS here for orbit_stats traffic
       ORBIT_METRICS_PASSWORD: ${ORBIT_METRICS_PASSWORD:-}  # 16+ chars = the telegraf login; empty = none
+      ORBIT_METRICS_DAYS: ${ORBIT_METRICS_DAYS:-7}           # CPU/memory history kept in data.db
+      ORBIT_MSG_LIMIT: ${ORBIT_MSG_LIMIT:-0}                 # flag logins above N messages a minute; 0 = off
     volumes:
       - orbit-data:/pb_data   # the whole state: devices, wallets, rules, admins, passkeys
     # no ports: kong for people, broker for /goauth

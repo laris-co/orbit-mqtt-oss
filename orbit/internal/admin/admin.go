@@ -10,7 +10,8 @@
 //	POST   /api/orbit/check                 {username, password?, clientid?, topic, access} -> login + topic
 //	GET    /api/orbit/topics?q=&limit=      last message per topic (when topic watching is on)
 //	GET    /api/orbit/clients?q=&limit=     client ids seen through auth: user, last login, last topic
-//	GET    /api/orbit/resources             CPU and memory per container and host, with 1 h history (telegraf)
+//	GET    /api/orbit/resources?range=      CPU and memory per container and host; history 1h (memory), 24h, 7d, 30d (data.db)
+//	GET    /api/orbit/rates                 messages per minute per topic and per login (ORBIT_MSG_LIMIT flags)
 //	GET    /api/orbit/config                orbit settings and the broker's config files
 package admin
 
@@ -20,6 +21,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
@@ -98,6 +100,7 @@ type Settings struct {
 	PasskeyRPID     string `json:"passkey_rp_id"`
 	AuthLog         bool   `json:"auth_log"`
 	BrokerConfigDir string `json:"broker_config_dir"`
+	MsgLimit        int64  `json:"msg_limit_per_min"`
 }
 
 // Routes registers the API on r. settings is fixed at start.
@@ -212,8 +215,34 @@ func Routes(se *core.ServeEvent, hub *stats.Hub, settings Settings) {
 		return e.JSON(200, map[string]any{"clients": c, "total": total})
 	})
 
+	// ?range=1h (default: 10 s readings, from memory), 24h (5 min averages) or 7d (30 min), from data.db
 	g.GET("/resources", func(e *core.RequestEvent) error {
-		return e.JSON(200, map[string]any{"now": hub.Resources(), "history": hub.History()})
+		out := map[string]any{"now": hub.Resources()}
+		span, step := map[string]time.Duration{"24h": 24 * time.Hour, "7d": 7 * 24 * time.Hour, "30d": 30 * 24 * time.Hour},
+			map[string]int64{"24h": 300, "7d": 1800, "30d": 7200}
+		r := e.Request.URL.Query().Get("range")
+		if d, ok := span[r]; ok {
+			rows, err := store.MetricsSince(app, time.Now().Add(-d), step[r])
+			if err != nil {
+				return e.BadRequestError(err.Error(), nil)
+			}
+			hist := map[string][]stats.Point{}
+			for _, row := range rows {
+				hist[row.Name] = append(hist[row.Name], stats.Point{T: row.T, CPU: row.CPU, Mem: row.Mem})
+			}
+			out["history"] = hist
+		} else {
+			out["history"] = hub.History()
+		}
+		return e.JSON(200, out)
+	})
+
+	g.GET("/rates", func(e *core.RequestEvent) error {
+		r, err := Rates(app, hub, settings.MsgLimit)
+		if err != nil {
+			return e.BadRequestError(err.Error(), nil)
+		}
+		return e.JSON(200, r)
 	})
 
 	g.GET("/config", func(e *core.RequestEvent) error {

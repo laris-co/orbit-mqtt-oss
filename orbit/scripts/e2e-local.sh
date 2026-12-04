@@ -64,7 +64,7 @@ mcp() { curl -s --max-time 10 -X POST "http://127.0.0.1:$PORT/mcp" -H "Authoriza
 NT=$(curl -s --max-time 10 -X POST "http://127.0.0.1:$PORT/mcp" -H "Authorization: Bearer $MCP_TOKEN" \
   -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
   -d '{"jsonrpc":"2.0","id":3,"method":"tools/list"}' | rg -o '"name":"[a-z_]+"' | wc -l | tr -d ' ')
-check "mcp tools, no session" 12 "$NT"
+check "mcp tools, no session" 13 "$NT"
 check "mcp acl_check login"  '"login":"ok"' "$(mcp acl_check '{"username":"acme","password":"test-pass-123","clientid":"led1","topic":"Acme/led1/cmd","access":"write"}' | rg -o '"login":"ok"' | head -1)"
 check "mcp acl_check topic"  '"allowed":false' "$(mcp acl_check '{"username":"acme","clientid":"led1","topic":"Acme/led1/secret","access":"read"}' | rg -o '"allowed":false' | head -1)"
 mcp user_enable '{"name":"acme","enabled":false}' >/dev/null

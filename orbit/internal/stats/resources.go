@@ -45,6 +45,31 @@ const histLen = 360 // 1 h at telegraf's 10 s interval
 type usageHist struct {
 	Usage
 	hist []Point
+	// this minute so far, for the stored history
+	min            int64
+	sumCPU, sumMem float64
+	n              int
+}
+
+// Minute is one finished minute of one name: averages, for the stored history.
+type Minute struct {
+	Name     string
+	T        int64 // unix seconds, start of the minute
+	CPU, Mem float64
+}
+
+// add counts a reading into its minute and returns the previous minute when a new one starts.
+func (u *usageHist) add(name string, p Point) (done Minute, ok bool) {
+	m := p.T / 60 * 60
+	if u.n > 0 && m != u.min {
+		done, ok = Minute{name, u.min, round1(u.sumCPU / float64(u.n)), round1(u.sumMem / float64(u.n))}, true
+		u.sumCPU, u.sumMem, u.n = 0, 0, 0
+	}
+	u.min = m
+	u.sumCPU += p.CPU
+	u.sumMem += p.Mem
+	u.n++
+	return
 }
 
 type telegrafMetric struct {
@@ -87,7 +112,11 @@ func (h *Hub) seeMetric(payload []byte) {
 	case "docker_container_mem":
 		if u := get(m.Tags["container_name"]); u != nil {
 			u.MemMB, u.MemLimitMB, u.MemPct, u.At = m.Fields["usage"]/1048576, m.Fields["limit"]/1048576, m.Fields["usage_percent"], at
-			u.hist = appendPoint(u.hist, Point{at.Unix(), round1(u.CPU), round1(u.MemMB)})
+			p := Point{at.Unix(), round1(u.CPU), round1(u.MemMB)}
+			u.hist = appendPoint(u.hist, p)
+			if d, ok := u.add(u.Name, p); ok {
+				h.minutes = append(h.minutes, d)
+			}
 		}
 	case "cpu":
 		if m.Tags["cpu"] == "cpu-total" {
@@ -95,7 +124,11 @@ func (h *Hub) seeMetric(payload []byte) {
 		}
 	case "mem":
 		h.host.MemMB, h.host.MemLimitMB, h.host.MemPct, h.host.At = m.Fields["used"]/1048576, m.Fields["total"]/1048576, m.Fields["used_percent"], at
-		h.host.hist = appendPoint(h.host.hist, Point{at.Unix(), round1(h.host.CPU), round1(h.host.MemMB)})
+		p := Point{at.Unix(), round1(h.host.CPU), round1(h.host.MemMB)}
+		h.host.hist = appendPoint(h.host.hist, p)
+		if d, ok := h.host.add("host", p); ok {
+			h.minutes = append(h.minutes, d)
+		}
 	case "disk":
 		h.host.DiskGB, h.host.DiskTotGB, h.host.DiskPct = round1(m.Fields["used"]/1073741824), round1(m.Fields["total"]/1073741824), round1(m.Fields["used_percent"])
 	case "system":
@@ -171,4 +204,16 @@ func (h *Hub) LogResources(every time.Duration, logf func(string, ...any)) {
 			logf("resources: %s", b.String())
 		}
 	}()
+}
+
+// TakeMinutes returns the finished minutes not yet stored, and forgets them.
+func (h *Hub) TakeMinutes() []Minute {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	m := h.minutes
+	h.minutes = nil
+	if len(m) > 10000 { // the store has been failing for a long time: keep the newest
+		m = m[len(m)-10000:]
+	}
+	return m
 }

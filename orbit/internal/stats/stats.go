@@ -61,9 +61,10 @@ type Hub struct {
 	clients     map[string]*Client
 
 	// CPU and memory fed by the optional telegraf service on orbit/metrics/#.
-	res  map[string]*usageHist
-	host usageHist
-	msgs atomic.Int64
+	res     map[string]*usageHist
+	host    usageHist
+	minutes []Minute // finished minutes waiting for the store
+	msgs    atomic.Int64
 }
 
 // Topic is the last message seen on one topic.
@@ -74,7 +75,35 @@ type Topic struct {
 	QoS      byte      `json:"qos"`
 	Retained bool      `json:"retained"`
 	Count    int64     `json:"count"`
+	PerMin   int64     `json:"per_min"` // messages in the last full minute
 	Last     time.Time `json:"last"`
+
+	min, inMin int64 // the minute being counted, and its count so far
+}
+
+// count adds one message at now and keeps PerMin as the last full minute's count.
+func (t *Topic) count(now time.Time) {
+	m := now.Unix() / 60
+	switch {
+	case m == t.min:
+		t.inMin++
+	case m == t.min+1:
+		t.PerMin, t.min, t.inMin = t.inMin, m, 1
+	default: // first message, or a gap of a minute or more
+		t.PerMin, t.min, t.inMin = 0, m, 1
+	}
+}
+
+// rate is PerMin as of now: zero once a whole minute has passed without a message.
+func (t Topic) rate(now time.Time) int64 {
+	m := now.Unix() / 60
+	switch m {
+	case t.min:
+		return t.PerMin
+	case t.min + 1:
+		return t.inMin
+	}
+	return 0
 }
 
 const maxTopics = 5000
@@ -96,16 +125,21 @@ func (h *Hub) seeTopic(m mqtt.Message) {
 		t = &Topic{Topic: m.Topic()}
 		h.topics[m.Topic()] = t
 	}
-	t.Payload, t.Bytes, t.QoS, t.Retained, t.Last = text, len(p), m.Qos(), m.Retained(), time.Now()
+	now := time.Now()
+	t.Payload, t.Bytes, t.QoS, t.Retained, t.Last = text, len(p), m.Qos(), m.Retained(), now
 	t.Count++
+	t.count(now)
 }
 
 // Topics returns the topics seen, newest first, filtered by a substring, at most limit.
 func (h *Hub) Topics(filter string, limit int) (out []Topic, total int, seen int64) {
 	h.mu.Lock()
+	now := time.Now()
 	for _, t := range h.topics {
 		if filter == "" || strings.Contains(t.Topic, filter) {
-			out = append(out, *t)
+			c := *t
+			c.PerMin = t.rate(now)
+			out = append(out, c)
 		}
 	}
 	total = len(h.topics)
@@ -115,6 +149,17 @@ func (h *Hub) Topics(filter string, limit int) (out []Topic, total int, seen int
 		out = out[:limit]
 	}
 	return out, total, h.msgs.Load()
+}
+
+// Busiest returns the topics with the most messages in the last full minute, at most limit.
+func (h *Hub) Busiest(limit int) []Topic {
+	all, _, _ := h.Topics("", 0)
+	sort.SliceStable(all, func(i, j int) bool { return all[i].PerMin > all[j].PerMin })
+	n := 0
+	for n < len(all) && all[n].PerMin > 0 && (limit <= 0 || n < limit) {
+		n++
+	}
+	return all[:n]
 }
 
 // NewHub starts counting now.

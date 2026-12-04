@@ -90,6 +90,9 @@ func main() {
 		if err := store.Ensure(e.App); err != nil {
 			return err
 		}
+		if err := store.EnsureMetrics(e.App); err != nil {
+			return err
+		}
 		// PocketBase's own per-IP limits for /api (admin login, records). Kong limits /, too.
 		if st := e.App.Settings(); !st.RateLimits.Enabled {
 			st.RateLimits.Enabled = true
@@ -115,6 +118,7 @@ func main() {
 		}
 		// The web UI (/orbit) and its API (/api/orbit/*, superusers only).
 		brokerURL := os.Getenv("ORBIT_BROKER")
+		msgLimit, _ := strconv.ParseInt(os.Getenv("ORBIT_MSG_LIMIT"), 10, 64)
 		hub.WatchTopics = brokerURL != "" && os.Getenv("ORBIT_WATCH_TOPICS") != "0"
 		confDir := os.Getenv("ORBIT_BROKER_CONF")
 		if confDir == "" {
@@ -124,12 +128,14 @@ func main() {
 			Web3: web3On, LoginDomain: web3.Domain, WrongLoginsMin: maxFails,
 			MCP: len(os.Getenv("ORBIT_MCP_TOKEN")) >= 32, Broker: brokerURL, WatchTopics: hub.WatchTopics,
 			PasskeyRPID: os.Getenv("ORBIT_PASSKEY_RP_ID"), AuthLog: logAuth, BrokerConfigDir: confDir,
+			MsgLimit: msgLimit,
 		})
 		webui.Routes(se)
 		// ORBIT_BROKER=tcp://broker:1883 turns on traffic numbers; empty = off.
 		if url := brokerURL; url != "" {
 			hub.WatchBroker(url, sys, func(f string, a ...any) { se.App.Logger().Warn(fmt.Sprintf(f, a...)) })
 			hub.LogResources(5*time.Minute, func(f string, a ...any) { se.App.Logger().Info(fmt.Sprintf(f, a...)) })
+			keepMetrics(se.App, hub)
 		}
 		return se.Next()
 	})
@@ -442,4 +448,32 @@ func listCmd(app *pocketbase.PocketBase) *cobra.Command {
 			return nil
 		},
 	}
+}
+
+// keepMetrics stores each finished minute of CPU and memory in data.db and drops minutes older
+// than ORBIT_METRICS_DAYS (default 7).
+func keepMetrics(app core.App, hub *stats.Hub) {
+	days, _ := strconv.Atoi(os.Getenv("ORBIT_METRICS_DAYS"))
+	if days <= 0 {
+		days = 7
+	}
+	go func() {
+		tick := time.NewTicker(time.Minute)
+		for n := 0; ; n++ {
+			<-tick.C
+			mins := hub.TakeMinutes()
+			rows := make([]store.MetricRow, 0, len(mins))
+			for _, m := range mins {
+				rows = append(rows, store.MetricRow{Name: m.Name, T: m.T, CPU: m.CPU, Mem: m.Mem})
+			}
+			if err := store.SaveMetrics(app, rows); err != nil {
+				app.Logger().Warn("metrics: save failed", "err", err)
+			}
+			if n%60 == 0 {
+				if err := store.PruneMetrics(app, time.Duration(days)*24*time.Hour); err != nil {
+					app.Logger().Warn("metrics: prune failed", "err", err)
+				}
+			}
+		}
+	}()
 }

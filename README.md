@@ -91,7 +91,10 @@ plain JSON answers. `orbit mcp` serves the same tools over stdio.
 | `wallet_add` / `wallet_remove` | web3 whitelist |
 | `rule_add` / `rule_remove` | topic rules |
 | `acl_check` | dry run: username, optional password, client id, topic, access, answered as the broker would |
-| `orbit_stats` | broker traffic, login and ACL counts, usernames locked right now (HTTP only) |
+| `orbit_stats` | broker traffic, login and ACL counts, usernames locked right now, host and container CPU/memory (HTTP only) |
+| `orbit_clients` | client ids seen through auth: username, last login answer, counts, last topic checked (HTTP only) |
+| `orbit_topics` | topics seen, last payload, size, count, messages in the last minute (HTTP only) |
+| `orbit_rates` | messages per minute per login and the busiest topics; flags logins over `ORBIT_MSG_LIMIT` (HTTP only) |
 
 `GET /api/orbit/stats` returns the same numbers with a PocketBase superuser token.
 
@@ -102,20 +105,45 @@ Open `/orbit` (for example `http://localhost:8084/orbit`). Sign in once at `/_/`
 
 | Tab | What it does |
 |---|---|
-| Overview | broker `$SYS` numbers every 3 s, logins ok/denied/locked, ACL answers, locked usernames |
+| Overview | broker `$SYS` numbers, host CPU / memory / load / disk and each container (1 h, 24 h, 7 d, 30 d), logins, ACL answers |
+| Clients | client ids seen through auth: username, last login, ok / refused counts, last topic checked |
+| Topics | last message on each topic, messages per minute, live; filter and pause |
+| Rates | messages per minute per login and the busiest topics; logins over `ORBIT_MSG_LIMIT` flagged |
 | Devices & rules | add a device (password shown once), enable/disable, remove, add/delete rules |
-| ACL check | dry run: would this login, client id and topic be allowed |
-| Topics | last message on each topic, live; filter and pause |
+| Topic check | dry run: would this login, client id and topic be allowed |
 | Config | orbit settings (no secrets) and the Mosquitto config files, read-only |
 
 One HTML file, no build step: React 18 and htm from esm.sh, Tailwind v4 browser build from
-jsdelivr, versions pinned, and the page's CSP allows only those two hosts. The API behind it
+jsdelivr, fonts from Google Fonts, versions pinned, and the page's CSP allows only those hosts. The API behind it
 is `/api/orbit/*`, superusers only.
 
 The Config tab reads `ORBIT_BROKER_CONF` (default `/etc/orbit/broker`): mount
 `mosquitto/mosquitto.conf` and any `conf.d/` there read-only, as `deploy/tls-example` does.
 The Topics tab subscribes to `#` as orbit's internal superuser; set `ORBIT_WATCH_TOPICS=0`
 to turn it off.
+
+## Host metrics (optional)
+
+`docker compose --profile metrics up -d` adds telegraf. It reads the host's own `/proc` and `/`
+(mounted read-only) and the Docker socket, and every 10 s publishes the host's CPU, memory, load
+and disk, and CPU and memory of this stack's containers (`ORBIT_METRICS_CONTAINERS`, default
+`orbit*`), to `orbit/metrics/<measurement>/<container>`, **retained**: orbit, or any MQTT client,
+has the latest reading the moment it subscribes.
+
+- Login: `orbit-metrics` with `ORBIT_METRICS_PASSWORD` (16+ chars). It may only write
+  `orbit/metrics/#`; it is never a stored device and never a superuser.
+- Orbit keeps 1 h of 10 s readings in memory and 1-minute averages in `data.db` for
+  `ORBIT_METRICS_DAYS` (7), shown in Overview and in `orbit_stats`, and logs a summary every 5 min.
+- The Docker socket can drive Docker even mounted read-only: that is why the service is behind a
+  profile. Set `DOCKER_GID` to the socket's group.
+
+## Message rates
+
+Mosquitto 2.0 has no per-client publish rate limit. Orbit measures instead: from the topic watch
+it counts messages per topic per minute, and sums them per login over the topics that login's
+write rules cover (`orbit_rates`, the Rates tab). `ORBIT_MSG_LIMIT` flags logins above that many
+messages a minute; it does not drop or disconnect them. Per-connection limits the broker does
+enforce: `max_inflight_messages`, `max_queued_messages`, `max_packet_size` (see mosquitto.conf).
 
 ## Stats and limits
 
@@ -166,6 +194,9 @@ it is not lowered for them: a v3.1.1 device asking for more than the maximum is 
 | `ORBIT_BROKER` | `tcp://broker:1883` in compose | where orbit reads `$SYS` for stats; empty = no traffic numbers |
 | `ORBIT_WATCH_TOPICS` | on | `0` = the web UI's Topics tab does not subscribe to `#` |
 | `ORBIT_BROKER_CONF` | `/etc/orbit/broker` | broker config files shown read-only in the web UI |
+| `ORBIT_METRICS_PASSWORD` | empty | 16+ chars = the telegraf login (`orbit-metrics`) |
+| `ORBIT_METRICS_DAYS` | 7 | days of CPU/memory history kept in data.db |
+| `ORBIT_MSG_LIMIT` | 0 | flag logins above this many messages a minute; 0 = off |
 | `ORBIT_AUTH_LOG` | `0` | `1` logs every auth and ACL answer (never the password) |
 | `ORBIT_DATA` | `/pb_data` in the image | PocketBase data directory |
 

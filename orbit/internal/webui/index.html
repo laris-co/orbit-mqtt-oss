@@ -132,27 +132,34 @@ const Loading = () => html`<p class="text-sm text-ink-3">Loading…</p>`;
 const Th = ({ children, right }) => html`<th class=${"px-3 py-2 text-sm font-medium text-ink-3 " + (right ? "text-right" : "text-left")}>${children}</th>`;
 
 // ── CPU and memory, fed by the optional telegraf service ────────────────────────────────────
-function Spark({ points, k, max }) {
-  if (!points || points.length < 2) return html`<span class="text-ink-3">–</span>`;
-  const w = 120, h = 24, top = max || Math.max(1, ...points.map((p) => p[k]));
+function Spark({ points, k, max, w = 120, h = 24 }) {
+  if (!points || points.length < 2) return html`<span class="text-sm text-ink-3">no history yet</span>`;
+  const top = max || Math.max(1, ...points.map((p) => p[k]));
   const d = points.map((p, i) => `${((i / (points.length - 1)) * w).toFixed(1)},${(h - (p[k] / top) * (h - 2) - 1).toFixed(1)}`).join(" ");
   return html`<svg width=${w} height=${h} viewBox=${`0 0 ${w} ${h}`} class="text-accent" aria-hidden="true"><polyline points=${d} fill="none" stroke="currentColor" stroke-width="1.5" /></svg>`;
 }
+const RANGES = [["1h", "1 h"], ["24h", "24 h"], ["7d", "7 d"], ["30d", "30 d"]];
 function Usage() {
-  const [d, err] = usePoll(() => api("/resources"), 10000);
+  const [range, setRange] = useState("1h");
+  const [d, err] = usePoll(() => api("/resources?range=" + range), range === "1h" ? 10000 : 60000, [range]);
   if (err) return html`<${Err} e=${err} />`;
   if (!d) return html`<${Loading} />`;
   const { host, containers } = d.now;
   if (!host && containers.length === 0) return html`<p class="text-sm text-ink-3">No readings. Start the telegraf service (docker compose --profile metrics up -d) to see CPU and memory here.</p>`;
   const H = d.history.host;
   return html`<div class="space-y-4">
+    <div role="tablist" aria-label="history range" class="flex gap-1">
+      ${RANGES.map(([k, l]) => html`<button key=${k} role="tab" aria-selected=${range === k} onClick=${() => setRange(k)}
+        class=${"rounded-md border px-2.5 py-1 text-sm " + (range === k ? "border-accent text-ink" : "border-line text-ink-2 hover:text-ink")}>${l}</button>`)}
+      <span class="ml-2 self-center text-sm text-ink-3">${range === "1h" ? "10 s readings" : "averages, stored in orbit"}</span>
+    </div>
     ${host ? html`<dl class="grid grid-cols-2 gap-px overflow-hidden rounded-md border border-line bg-line lg:grid-cols-4">
       <div class="min-w-0 bg-panel px-4 py-3"><dt class="text-sm text-ink-3">host CPU</dt>
         <dd class="mt-1 font-mono text-xl tabular-nums text-ink">${host.cpu_percent.toFixed(0)}%</dd>
-        <dd class="mt-1"><${Spark} points=${H} k="cpu" max=${100} /></dd></div>
+        <dd class="mt-1"><${Spark} points=${H} k="cpu" max=${100} w=${220} h=${36} /></dd></div>
       <div class="min-w-0 bg-panel px-4 py-3"><dt class="text-sm text-ink-3">host memory</dt>
         <dd class="mt-1 font-mono text-xl tabular-nums text-ink">${(host.mem_mb / 1024).toFixed(1)} / ${(host.mem_limit_mb / 1024).toFixed(1)} GB</dd>
-        <dd class="mt-1"><${Spark} points=${H} k="mem" max=${host.mem_limit_mb} /></dd></div>
+        <dd class="mt-1"><${Spark} points=${H} k="mem" max=${host.mem_limit_mb} w=${220} h=${36} /></dd></div>
       <div class="min-w-0 bg-panel px-4 py-3"><dt class="text-sm text-ink-3">load, 1 min</dt>
         <dd class="mt-1 font-mono text-xl tabular-nums text-ink">${host.load1.toFixed(2)}</dd>
         <dd class="mt-0.5 text-sm text-ink-3">${host.cpus} cores</dd></div>
@@ -301,6 +308,37 @@ function Clients() {
   <//>`;
 }
 
+// ── Rates: messages per minute per login and per topic ─────────────────────────────────────
+function Rates() {
+  const [d, err] = usePoll(() => api("/rates"), 10000);
+  if (err) return html`<${Err} e=${err} />`;
+  if (!d) return html`<${Loading} />`;
+  return html`<div class="space-y-6">
+    <${Panel} title="Per login" note=${d.limit_per_min ? `Flagged above ${d.limit_per_min.toLocaleString()} messages a minute (ORBIT_MSG_LIMIT). Mosquitto does not enforce it.` : "Set ORBIT_MSG_LIMIT to flag logins above a number of messages a minute. Mosquitto does not enforce it."}>
+      ${d.devices.length === 0 ? html`<p class="text-sm text-ink-3">No login published in the last full minute.</p>` : html`
+      <table class="w-full text-sm">
+        <thead><tr class="border-b border-line"><${Th}>login</${Th}><${Th} right>messages / min</${Th}><${Th} right>topics</${Th}><${Th}>limit</${Th}></tr></thead>
+        <tbody>${d.devices.map((x) => html`<tr key=${x.name} class="border-b border-line last:border-0">
+          <td class="break-all px-3 py-2 font-mono text-ink">${x.name}</td>
+          <td class=${"px-3 py-2 text-right font-mono tabular-nums " + (x.over_limit ? "text-bad" : "text-ink")}>${num(x.per_min)}</td>
+          <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${x.topics}</td>
+          <td class="px-3 py-2">${x.over_limit ? html`<${Tag} tone="bad">over limit</${Tag}>` : html`<span class="text-ink-3">–</span>`}</td></tr>`)}</tbody>
+      </table>`}
+    <//>
+    <${Panel} title="Busiest topics" note="Messages in the last full minute, from the topic watch.">
+      ${d.topics.length === 0 ? html`<p class="text-sm text-ink-3">No messages in the last full minute.</p>` : html`
+      <div class="overflow-x-auto"><table class="w-full min-w-[560px] text-sm">
+        <thead><tr class="border-b border-line"><${Th}>topic</${Th}><${Th} right>messages / min</${Th}><${Th} right>last size</${Th}><${Th} right>last</${Th}></tr></thead>
+        <tbody>${d.topics.map((t) => html`<tr key=${t.topic} class="border-b border-line last:border-0">
+          <td class="break-all px-3 py-2 font-mono text-ink">${t.topic}</td>
+          <td class="px-3 py-2 text-right font-mono tabular-nums text-ink">${num(t.per_min)}</td>
+          <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${t.bytes} B</td>
+          <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${ago(t.last)}</td></tr>`)}</tbody>
+      </table></div>`}
+    <//>
+  </div>`;
+}
+
 // ── Topic check ─────────────────────────────────────────────────────────────────────────────
 function Check() {
   const [f, setF] = useState({ username: "", password: "", clientid: "", topic: "", access: "write" });
@@ -338,12 +376,13 @@ function Topics() {
     ${!d ? html`<${Loading} />` : !d.watching ? html`<p class="text-sm text-accent">Not watching topics. Set ORBIT_BROKER and leave ORBIT_WATCH_TOPICS unset.</p>` : html`
     <p class="mb-3 text-sm text-ink-3">${d.total} topics · ${num(d.messages_seen)} messages since start · showing ${d.topics.length}${paused ? " · paused" : ""}</p>
     <div class="overflow-x-auto"><table class="w-full min-w-[640px] text-sm">
-      <thead><tr class="border-b border-line"><${Th}>topic</${Th}><${Th}>payload</${Th}><${Th} right>bytes</${Th}><${Th} right>count</${Th}><${Th} right>last</${Th}></tr></thead>
+      <thead><tr class="border-b border-line"><${Th}>topic</${Th}><${Th}>payload</${Th}><${Th} right>bytes</${Th}><${Th} right>count</${Th}><${Th} right>/ min</${Th}><${Th} right>last</${Th}></tr></thead>
       <tbody>${d.topics.map((t) => html`<tr key=${t.topic} class="border-b border-line align-top last:border-0">
         <td class="break-all px-3 py-2 font-mono text-ink">${t.topic}${t.retained && html` <${Tag} tone="accent">retained</${Tag}>`}</td>
         <td class="break-all px-3 py-2 font-mono text-ink-2">${t.payload}</td>
         <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${t.bytes}</td>
         <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${num(t.count)}</td>
+        <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${num(t.per_min)}</td>
         <td class="whitespace-nowrap px-3 py-2 text-right text-ink-3">${ago(t.last)}</td></tr>`)}</tbody>
     </table></div>`}
   <//>`;
@@ -364,6 +403,7 @@ function Config() {
     ["topic watching", o.watch_topics ? "on" : "off"],
     ["passkey host", o.passkey_rp_id || "localhost"],
     ["auth log", o.auth_log ? "on (never passwords)" : "off"],
+    ["message limit (flag only)", o.msg_limit_per_min ? o.msg_limit_per_min.toLocaleString() + " per minute per login" : "not set"],
   ];
   return html`<div class="space-y-6">
     <${Panel} title="Orbit settings" note="From the environment at start. Secrets show only as on or off.">
@@ -381,7 +421,7 @@ function Config() {
 
 // ── shell: side rail on wide screens, a tab row on phones; one column for every view ────────
 const TABS = [
-  ["overview", "Overview", Overview], ["clients", "Clients", Clients], ["topics", "Topics", Topics],
+  ["overview", "Overview", Overview], ["clients", "Clients", Clients], ["topics", "Topics", Topics], ["rates", "Rates", Rates],
   ["devices", "Devices & rules", Devices], ["check", "Topic check", Check], ["config", "Config", Config],
 ];
 const pick = () => (TABS.some(([k]) => k === location.hash.slice(1)) ? location.hash.slice(1) : "overview");

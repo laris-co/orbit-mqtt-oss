@@ -1,6 +1,9 @@
 package stats
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestSeeMetric(t *testing.T) {
 	h := NewHub(nil, 10)
@@ -24,5 +27,26 @@ func TestSeeMetric(t *testing.T) {
 	}
 	if host.CPU != 25 || host.MemMB != 2048 || host.MemPct != 25 || host.Load1 != 0.5 || host.CPUs != 4 {
 		t.Fatalf("host: %+v", host.Usage)
+	}
+}
+
+func TestTopicRate(t *testing.T) {
+	var tp Topic
+	base := time.Unix(1764820000/60*60, 0) // start of a minute
+	for i := 0; i < 30; i++ {
+		tp.count(base.Add(time.Duration(i) * time.Second))
+	}
+	if r := tp.rate(base.Add(59 * time.Second)); r != 0 {
+		t.Fatalf("first minute not finished, rate %d", r)
+	}
+	if r := tp.rate(base.Add(61 * time.Second)); r != 30 {
+		t.Fatalf("after the minute: %d, want 30", r)
+	}
+	tp.count(base.Add(65 * time.Second))
+	if tp.PerMin != 30 || tp.rate(base.Add(70*time.Second)) != 30 {
+		t.Fatalf("second minute: %+v", tp)
+	}
+	if r := tp.rate(base.Add(200 * time.Second)); r != 0 {
+		t.Fatalf("silent for minutes: %d", r)
 	}
 }
