@@ -62,12 +62,23 @@
   table.stack td { display: block; position: relative; min-width: 0; max-width: none; width: auto; min-height: 1.75rem; padding: 0.1875rem 0 0.1875rem 7.5rem; text-align: left; white-space: normal; }
   table.stack td::before { content: attr(data-label); position: absolute; left: 0; top: 0.1875rem; width: 7rem; font-family: var(--font-sans); font-size: 13px; line-height: 1.25rem; font-weight: 400; color: var(--color-ink-3); }
 }
+/* a row whose count went up flashes once; nothing moves. Two names, so a second bump restarts it.
+   Reduced motion: the base layer's !important rule turns these off. */
+@keyframes bump0 { from { background-color: color-mix(in oklch, var(--color-accent) 16%, transparent); } to { background-color: transparent; } }
+@keyframes bump1 { from { background-color: color-mix(in oklch, var(--color-accent) 16%, transparent); } to { background-color: transparent; } }
+tr.bump-0 > td { animation: bump0 900ms cubic-bezier(0.16, 1, 0.3, 1); }
+tr.bump-1 > td { animation: bump1 900ms cubic-bezier(0.16, 1, 0.3, 1); }
+/* the "live" mark of the dashboard: a steady dot with one soft ring going out */
+@keyframes ping { 0% { transform: scale(1); opacity: 0.5; } 80%, 100% { transform: scale(2.6); opacity: 0; } }
+.live-dot { position: relative; display: inline-block; width: 8px; height: 8px; border-radius: 9999px; background: var(--color-ok); }
+.live-dot::after { content: ""; position: absolute; inset: 0; border-radius: inherit; background: var(--color-ok); animation: ping 2s cubic-bezier(0, 0, 0.2, 1) infinite; }
+.live-dot-off, .live-dot-off::after { background: var(--color-bad); animation: none; }
 </style>
 </head>
 <body class="min-h-dvh antialiased">
 <div id="app"></div>
 <script type="module">
-import React, { useState, useEffect, useCallback } from "https://esm.sh/react@18.3.1";
+import React, { useState, useEffect, useCallback, useRef } from "https://esm.sh/react@18.3.1";
 import { createRoot } from "https://esm.sh/react-dom@18.3.1/client";
 import htm from "https://esm.sh/htm@3.1.1";
 const html = htm.bind(React.createElement);
@@ -116,7 +127,7 @@ const Ago = ({ t }) => (t ? html`<span class="tabular-nums" title=${rel(t) + " �
 const pl = (n, w) => num(n) + " " + w + (+n === 1 ? "" : "s");
 // "1991 seconds" from $SYS -> "33 min"
 const dur = (v) => { const s = parseInt(v, 10); if (isNaN(s)) return v || "—"; const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60); return d ? d + " d " + h + " h" : h ? h + " h " + m + " min" : m ? m + " min" : s + " s"; };
-const bytes = (v) => { if (v === undefined || v === null || v === "" || isNaN(+v)) return "—"; let n = +v, i = 0; const u = ["B", "KB", "MB", "GB", "TB"]; while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; } return (i ? n.toFixed(1) : n) + " " + u[i]; };
+const bytes = (v) => { if (v === undefined || v === null || v === "" || isNaN(+v)) return "—"; let n = +v, i = 0; const u = ["B", "KB", "MB", "GB", "TB"]; while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; } return (i ? n.toFixed(1) : Math.round(n)) + " " + u[i]; };
 // A topic breaks only after a "/" (and inside a level only when one level alone is too wide).
 const Topic = ({ t }) => html`<span class="[overflow-wrap:anywhere] font-mono">${String(t).split("/").map((p, i) => i ? html`/<wbr />${p}` : p)}</span>`;
 const num = (v) => (v === undefined || v === null || v === "" ? "—" : isNaN(+v) ? v : (+v).toLocaleString());
@@ -260,14 +271,134 @@ function Usage() {
   </div>`;
 }
 
+// ── Live: the broker's own counters, sampled each time $SYS updates (every 10 s) ────────────
+// Kept at module level, so leaving the Overview tab and coming back keeps the last 15 minutes.
+const LIVE = { pts: [], last: null };
+const LIVE_KEEP = 15 * 60e3, LIVE_SHOW = 10 * 60e3;
+function liveSample(s) {
+  const t = s.broker.traffic || {};
+  const at = s.broker.updated ? Date.parse(s.broker.updated) : 0;
+  if (!at || (LIVE.last && LIVE.last.at === at)) return;
+  const cur = { at, rx: +t["messages/received"], tx: +t["messages/sent"], brx: +t["bytes/received"] };
+  const p = { t: at, conn: +t["clients/connected"] || 0, subs: +t["subscriptions/count"] || 0, ret: +t["retained messages/count"] || 0,
+    topics: (s.topics || {}).total || 0, active: (s.topics || {}).active || 0, in: null, out: null, bin: null };
+  const L = LIVE.last;
+  // a rate needs two readings; a broker restart resets its totals, which leaves a gap instead of a dip
+  if (L && cur.rx >= L.rx && cur.tx >= L.tx && at > L.at) {
+    const dt = (at - L.at) / 1000;
+    p.in = (cur.rx - L.rx) / dt; p.out = (cur.tx - L.tx) / dt; p.bin = (cur.brx - L.brx) / dt;
+  }
+  LIVE.last = cur; LIVE.pts.push(p);
+  while (LIVE.pts.length && at - LIVE.pts[0].t > LIVE_KEEP) LIVE.pts.shift();
+}
+const rate = (v) => (v === null || v === undefined || isNaN(v) ? "—" : v < 10 ? v.toFixed(1) : Math.round(v).toLocaleString());
+const niceMax = (v) => { if (!(v > 0)) return 1; const p = 10 ** Math.floor(Math.log10(v)); const m = v / p; return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * p; };
+function useWidth() {
+  const ref = useRef(null); const [w, setW] = useState(0);
+  useEffect(() => { const el = ref.current; if (!el) return; const ro = new ResizeObserver(([e]) => setW(Math.round(e.contentRect.width))); ro.observe(el); return () => ro.disconnect(); }, []);
+  return [ref, w];
+}
+// the line of one series, broken where a reading has no value
+const linePath = (pts, k, x, y) => {
+  let d = "", pen = false;
+  for (const p of pts) { if (p[k] === null || p[k] === undefined) { pen = false; continue; } d += (pen ? "L" : "M") + x(p.t).toFixed(1) + "," + y(p[k]).toFixed(1); pen = true; }
+  return d;
+};
+// a tile's trace: data, not ornament; stretched to the tile, so it carries no text
+function Trace({ pts, k }) {
+  const v = pts.filter((p) => p[k] !== null && p[k] !== undefined);
+  if (v.length < 2) return null;
+  const t0 = v[0].t, t1 = v[v.length - 1].t || t0 + 1, top = Math.max(...v.map((p) => p[k])), bot = Math.min(...v.map((p) => p[k]));
+  const span = top - bot || 1;
+  const x = (t) => ((t - t0) / (t1 - t0 || 1)) * 100, y = (n) => 30 - ((n - bot) / span) * 26;
+  const line = linePath(v, k, x, y);
+  return html`<svg viewBox="0 0 100 32" preserveAspectRatio="none" class="h-full w-full" aria-hidden="true">
+    <path d=${line + "L100,32L0,32Z"} fill="color-mix(in oklch, var(--color-accent) 12%, transparent)" />
+    <path d=${line} fill="none" stroke="var(--color-accent)" stroke-width="1.5" vector-effect="non-scaling-stroke" /></svg>`;
+}
+const TILES = [
+  ["connections", "conn", num, "broker"],
+  ["subscriptions", "subs", num, "broker"],
+  ["topics", "topics", num, "seen by orbit"],
+  ["topics active", "active", num, "live in the last 2 min"],
+  ["retained", "ret", num, "stored by the broker"],
+  ["messages in / s", "in", rate, "published to the broker"],
+  ["messages out / s", "out", rate, "delivered to subscribers"],
+  ["bytes in / s", "bin", (v) => (v === null || v === undefined ? "—" : bytes(v) + "/s"), "payload and headers"],
+];
+function RateChart({ pts }) {
+  const [ref, w] = useWidth();
+  const H = 220, L = 52, R = 112, T = 14, B = 28;
+  const end = pts.length ? pts[pts.length - 1].t : Date.now(), start = end - LIVE_SHOW;
+  const vis = pts.filter((p) => p.t >= start);
+  const have = vis.filter((p) => p.in !== null).length;
+  const top = niceMax(Math.max(0, ...vis.map((p) => Math.max(p.in || 0, p.out || 0))));
+  const iw = Math.max(1, w - L - R), ih = H - T - B;
+  const x = (t) => L + ((t - start) / LIVE_SHOW) * iw, y = (v) => T + ih - (v / top) * ih;
+  const last = [...vis].reverse().find((p) => p.in !== null) || {};
+  // end labels: the current value beside each line, pushed apart when the two lines meet
+  let yi = y(last.in || 0), yo = y(last.out || 0);
+  if (Math.abs(yi - yo) < 16) { const m = (yi + yo) / 2; if (yi <= yo) { yi = m - 8; yo = m + 8; } else { yi = m + 8; yo = m - 8; } }
+  return html`<div ref=${ref} class="relative w-full" style=${{ height: H + "px" }}>
+    ${have < 2 ? html`<div class="absolute inset-0 grid place-items-center rounded-md border border-dashed border-line text-sm text-ink-3">collecting… a rate needs two broker readings, 10 s apart</div>` : w > 0 && html`
+    <svg width=${w} height=${H} role="img" aria-label=${"messages per second, last 10 minutes: in " + rate(last.in) + ", out " + rate(last.out)} class="block font-mono text-[11px]">
+      ${[0, 0.5, 1].map((f) => html`<g key=${f}>
+        <line x1=${L} x2=${L + iw} y1=${y(top * f)} y2=${y(top * f)} stroke="var(--color-line)" stroke-dasharray=${f ? "2 4" : ""} />
+        <text x=${L - 8} y=${y(top * f) + 4} text-anchor="end" fill="var(--color-ink-3)" class="tabular-nums">${rate(top * f)}</text></g>`)}
+      ${[[0, "10 min ago", "start"], [0.5, "5 min", "middle"], [1, "now", "end"]].map(([f, l, a]) => html`<text key=${l} x=${L + f * iw} y=${H - 8} text-anchor=${a} fill="var(--color-ink-3)">${l}</text>`)}
+      <path d=${linePath(vis, "in", x, y) + `L${x(last.t || end).toFixed(1)},${(T + ih).toFixed(1)}L${x(vis.find((p) => p.in !== null).t).toFixed(1)},${(T + ih).toFixed(1)}Z`} fill="color-mix(in oklch, var(--color-accent) 10%, transparent)" />
+      <path d=${linePath(vis, "out", x, y)} fill="none" stroke="var(--color-ok)" stroke-width="1.75" stroke-linejoin="round" />
+      <path d=${linePath(vis, "in", x, y)} fill="none" stroke="var(--color-accent)" stroke-width="2" stroke-linejoin="round" />
+      ${last.t && html`<g>
+        <circle cx=${x(last.t)} cy=${y(last.in)} r="3.5" fill="var(--color-accent)" /><circle cx=${x(last.t)} cy=${y(last.out)} r="3" fill="var(--color-ok)" />
+        <text x=${x(last.t) + 10} y=${yi + 4} fill="var(--color-accent)" class="tabular-nums">${rate(last.in)} in</text>
+        <text x=${x(last.t) + 10} y=${yo + 4} fill="var(--color-ok)" class="tabular-nums">${rate(last.out)} out</text></g>`}
+    </svg>`}
+  </div>`;
+}
+function Live({ s }) {
+  const pts = LIVE.pts, now = Date.now();
+  const lastRate = [...pts].reverse().find((p) => p.in !== null) || {};
+  const t = s.broker.traffic || {};
+  // tiles show the newest number: counts from this answer, rates from the last two broker readings
+  const cur = { conn: +t["clients/connected"], subs: +t["subscriptions/count"], ret: +t["retained messages/count"],
+    topics: (s.topics || {}).total, active: (s.topics || {}).active, in: lastRate.in, out: lastRate.out, bin: lastRate.bin };
+  const age = s.broker.updated ? Math.round((now - Date.parse(s.broker.updated)) / 1000) : null;
+  const fresh = s.broker.watching && age !== null && age < 30;
+  return html`<${Panel} title="Live"
+    note="Connections, subscriptions, retained and message rates are the broker's own $SYS counters (Mosquitto, every 10 s), the same kind of numbers EMQX's dashboard shows. Topics are what orbit has seen on #."
+    right=${html`<span class="inline-flex items-center gap-2 text-sm ${fresh ? "text-ink-2" : "text-bad"}">
+      <span class=${"live-dot" + (fresh ? "" : " live-dot-off")} aria-hidden="true"></span>${fresh ? "live" : age === null ? "no broker reading yet" : "no broker reading for " + age + " s"}</span>`}>
+    <div>
+    <dl class="grid grid-cols-2 gap-px overflow-hidden rounded-md border border-line bg-line lg:grid-cols-4 2xl:grid-cols-8">
+      ${TILES.map(([label, k, fmt, hint]) => html`<div key=${k} class="relative min-w-0 bg-panel px-4 pb-11 pt-3">
+        <dt class="truncate text-sm text-ink-3">${label}</dt>
+        <dd class="mt-1.5 truncate font-mono text-[28px] leading-none tracking-tight text-ink tabular-nums">${fmt(cur[k])}</dd>
+        <dd class="mt-1.5 text-[13px] leading-snug text-ink-3">${hint}</dd>
+        <dd class="absolute inset-x-0 bottom-0 h-9"><${Trace} pts=${pts.filter((p) => p.t >= now - LIVE_SHOW)} k=${k} /></dd>
+      </div>`)}
+    </dl>
+    <div class="mt-5">
+      <div class="mb-2 flex flex-wrap items-center gap-x-5 gap-y-1 text-sm">
+        <h3 class="font-medium text-ink">Messages per second, last 10 minutes</h3>
+        <span class="inline-flex items-center gap-2 text-ink-2"><span class="h-0.5 w-4 rounded bg-accent" aria-hidden="true"></span>in (published)</span>
+        <span class="inline-flex items-center gap-2 text-ink-2"><span class="h-0.5 w-4 rounded bg-ok" aria-hidden="true"></span>out (delivered)</span>
+      </div>
+      <${RateChart} pts=${pts} />
+    </div>
+    </div>
+  <//>`;
+}
+
 // ── Overview ────────────────────────────────────────────────────────────────────────────────
 function Overview() {
-  const [s, err] = usePoll(() => api("/stats"), 3000);
+  const [s, err] = usePoll(async () => { const r = await api("/stats"); liveSample(r); return r; }, 2000);
   if (err && !s) return html`<${Err} e=${err} />`;
   if (!s) return html`<${Loading} />`;
   const t = s.broker.traffic || {};
   return html`<div class="space-y-6">
     <${Stale} e=${err} />
+    <${Live} s=${s} />
     <${Panel} title="Broker" note="Mosquitto $SYS, every 10 s"
       right=${s.broker.watching ? html`<${Tag} tone="ok">live · ${ago(s.broker.updated)}</${Tag}>` : html`<${Tag} tone="accent">not watched: ORBIT_BROKER unset</${Tag}>`}>
       <div class="space-y-3">
@@ -650,28 +781,94 @@ function Check() {
 }
 
 // ── Topics: last message per topic ──────────────────────────────────────────────────────────
+// ── lists that keep their order ─────────────────────────────────────────────────────────────
+// Nat: rows that jump on every refresh cannot be followed. Rows stand in the order this view first
+// saw their topic; a poll only updates them in place, and a new topic joins at the bottom.
+const ORDER_CAP = 20000;
+function useSteady() {
+  const r = useRef(null);
+  if (!r.current) r.current = { seq: 0, polls: 0, rows: new Map() }; // topic -> { seq, first, firstPoll, count, bumps, bumpAt, poll, data, gone, out }
+  return r.current;
+}
+// Merge one answer. complete: the answer held every row of the current scope, so a row in scope
+// that is missing has left it: gone (no longer stored) when goneIfMissing, else out (hidden).
+function steadyMerge(st, list, { inScope, complete, goneIfMissing } = {}) {
+  const now = Date.now();
+  st.polls++;
+  for (const d of list) {
+    let r = st.rows.get(d.topic);
+    if (!r) { r = { seq: st.seq++, first: now, firstPoll: st.polls, count: d.count, bumps: 0, bumpAt: 0 }; st.rows.set(d.topic, r); }
+    else if (d.count > r.count) { r.bumps++; r.bumpAt = now; }
+    r.count = d.count; r.data = d; r.poll = st.polls; r.gone = false; r.out = false;
+  }
+  if (complete && inScope) for (const [k, r] of st.rows) if (r.poll !== st.polls && inScope(k, r)) { if (goneIfMissing) r.gone = true; else r.out = true; }
+  // memory bound: drop the oldest rows this answer did not carry
+  if (st.rows.size > ORDER_CAP) for (const [k, r] of st.rows) { if (st.rows.size <= ORDER_CAP) break; if (r.poll !== st.polls) st.rows.delete(k); }
+}
+// an MQTT filter (+, #) when it has one, otherwise a substring: the same rule as the server
+const covers = (f, t) => {
+  if (!f) return true;
+  if (!/[+#]/.test(f)) return t.includes(f);
+  const a = f.split("/"), b = t.split("/");
+  for (let i = 0; i < a.length; i++) { if (a[i] === "#") return true; if (i >= b.length || (a[i] !== "+" && a[i] !== b[i])) return false; }
+  return a.length === b.length;
+};
+// The status of a row, as a word (the colour only repeats it):
+//   new     the topic appeared after this view opened, less than 60 s ago
+//   active  a live message (not the broker's stored copy) in the last 2 min: last_live
+//   stale   the broker stores a message here and no live one came since orbit started watching: state "stale"
+//   idle    live messages came, but none in the last 2 min
+//   stored  only the broker's stored copy seen so far, and orbit watched too briefly to call it stale
+//   cleared the broker no longer stores a message here (Retained only)
+const ACTIVE_MS = 120e3;
+function status(r, now) {
+  const d = r.data || {};
+  if (r.gone) return ["cleared", "plain"];
+  if (r.firstPoll > 1 && now - r.first < 60e3) return ["new", "accent"];
+  if (d.last_live && now - Date.parse(d.last_live) < ACTIVE_MS) return ["active", "ok"];
+  if (d.state === "stale") return ["stale", "bad"];
+  if (d.live > 0) return ["idle", "plain"];
+  return ["stored", "plain"];
+}
+// a row whose count went up in this answer flashes once; the two names restart the animation
+const bumpClass = (r, now) => (r.bumpAt && now - r.bumpAt < 1500 ? " bump-" + (r.bumps % 2) : "");
+const Count = ({ n }) => html`<span class="font-mono tabular-nums text-ink"><span class="text-ink-3">×</span>${num(n)}</span>`;
+const More = ({ shown, total, onMore }) => total > shown && html`<div class="mt-3 flex flex-wrap items-center gap-3 text-sm text-ink-3">
+  <span class="tabular-nums">${num(total - shown)} more below, the newest last</span>
+  <${Btn} kind="ghost" onClick=${onMore}>Show ${num(Math.min(300, total - shown))} more</${Btn}></div>`;
+
 function Topics() {
   const [q, setQ] = useState("");
   const [paused, setPaused] = useState(false);
-  const [d, err, , at] = usePoll(() => api("/topics?limit=300&q=" + encodeURIComponent(q)), paused ? 0 : 2000, [q, paused]);
+  const [show, setShow] = useState(300);
+  const st = useSteady();
+  const [d, err, , at] = usePoll(async () => {
+    const r = await api("/topics?limit=1000&q=" + encodeURIComponent(q));
+    steadyMerge(st, r.topics);
+    return r;
+  }, paused ? 0 : 2000, [q, paused]);
   if (err && !d) return html`<${Err} e=${err} />`;
-  const stateTag = (t) => t.state === "stale" ? html` <${Tag} tone="bad">retained · stale</${Tag}>` : t.state === "active" ? html` <${Tag} tone="ok">retained · active</${Tag}>` : "";
-  return html`<div class="space-y-6"><${Panel} title="Topics" updated=${at} note="Last message on each topic, every 2 s."
+  const now = Date.now();
+  const rows = [...st.rows].filter(([k]) => !q || k.includes(q));
+  const view = rows.slice(0, show);
+  return html`<div class="space-y-6"><${Panel} title="Topics" updated=${at}
+    note="Every topic in the order this page first saw it; new topics join at the bottom and nothing moves. ×N = messages orbit has seen on the topic."
     right=${html`<${Input} aria-label="filter topics" placeholder="filter" value=${q} onInput=${(e) => setQ(e.target.value)} class="w-48 font-mono" />
       <${Btn} kind="ghost" onClick=${() => setPaused(!paused)}>${paused ? "Resume" : "Pause"}</${Btn}>`}>
     <${Stale} e=${err} />
     ${!d ? html`<${Loading} />` : !d.watching ? html`<p class="text-sm text-accent">Not watching topics. Set ORBIT_BROKER and leave ORBIT_WATCH_TOPICS unset.</p>` : html`
-    <p class="mb-3 text-sm text-ink-3">${pl(d.total, "topic")} · ${pl(d.messages_seen, "message")} since start · showing ${d.topics.length}${paused ? " · paused" : ""}</p>
-    <div class="relative overflow-x-auto"><table class="stack w-full min-w-[640px] text-sm">
-      <thead><tr class="border-b border-line"><${Th}>topic</${Th}><${Th}>payload</${Th}><${Th} right>bytes</${Th}><${Th} right>live</${Th}><${Th} right>/ min</${Th}><${Th} right>last</${Th}></tr></thead>
-      <tbody>${d.topics.map((t) => html`<tr key=${t.topic} class="border-b border-line align-top last:border-0">
-        <td data-label="topic" class="px-3 py-2 text-ink"><${Topic} t=${t.topic} />${stateTag(t)}</td>
+    <p class="mb-3 text-sm text-ink-3">${pl(d.total, "topic")} on the broker · ${pl(d.messages_seen, "message")} since start · ${num(rows.length)} in this view${paused ? " · paused" : ""}</p>
+    <div class="relative overflow-x-auto"><table class="stack w-full min-w-[720px] text-sm">
+      <thead><tr class="border-b border-line"><${Th}>topic</${Th}><${Th}>status</${Th}><${Th}>payload</${Th}><${Th} right>count</${Th}><${Th} right>/ min</${Th}><${Th} right>last</${Th}></tr></thead>
+      <tbody>${view.map(([k, r]) => { const t = r.data; const [w, tone] = status(r, now); return html`<tr key=${k} class=${"border-b border-line align-top last:border-0" + bumpClass(r, now)}>
+        <td data-label="topic" class="px-3 py-2 text-ink"><${Topic} t=${k} /></td>
+        <td data-label="status" class="px-3 py-2"><${Tag} tone=${tone}>${w}</${Tag}></td>
         <td data-label="payload" class="min-w-48 px-3 py-2"><${Kv} text=${t.payload} /></td>
-        <td data-label="bytes" class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${t.bytes}</td>
-        <td data-label="live" class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${num(t.live)}</td>
+        <td data-label="count" class="px-3 py-2 text-right"><${Count} n=${t.count} /></td>
         <td data-label="/ min" class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${num(t.per_min)}</td>
-        <td data-label="last" class="whitespace-nowrap px-3 py-2 text-right text-ink-3"><${Ago} t=${t.last_live || t.last} /></td></tr>`)}</tbody>
-    </table></div>`}
+        <td data-label="last" class="whitespace-nowrap px-3 py-2 text-right text-ink-3"><${Ago} t=${t.last_live || t.last} /></td></tr>`; })}</tbody>
+    </table></div>
+    <${More} shown=${view.length} total=${rows.length} onMore=${() => setShow(show + 300)} />`}
   <//><${Retained} /></div>`;
 }
 
@@ -679,7 +876,16 @@ function Topics() {
 function Retained() {
   const [f, setF] = useState("");
   const [state, setState] = useState("stale"); const [idle, setIdle] = useState("");
-  const [d, err, reload, at] = usePoll(() => api("/retained?limit=300&state=" + state + "&idle=" + idle + "&q=" + encodeURIComponent(f)), 10000, [f, state, idle]);
+  const [show, setShow] = useState(300);
+  const st = useSteady();
+  const LIMIT = 1000;
+  const [d, err, reload, at] = usePoll(async () => {
+    const r = await api("/retained?limit=" + LIMIT + "&state=" + state + "&idle=" + idle + "&q=" + encodeURIComponent(f));
+    // a short answer holds every stored message in scope: one that is missing was cleared (all states) or changed state (hidden)
+    steadyMerge(st, r.topics, { complete: r.topics.length < LIMIT && !idle, goneIfMissing: !state,
+      inScope: (k, row) => covers(f, k) && !row.gone && (!state || (row.data && row.data.state === state)) });
+    return r;
+  }, 10000, [f, state, idle]);
   const [msg, setMsg] = useState(null); const [busy, setBusy] = useState(false);
   const clear = async (dry) => {
     setMsg(null); setBusy(true);
@@ -688,11 +894,17 @@ function Retained() {
       if (dry) {
         if (r.topics.length && confirm(`Clear ${r.topics.length} ${state || "stored"} retained messages under "${f}"?\n\n${r.topics.slice(0, 15).join("\n")}${r.topics.length > 15 ? "\n…" : ""}\n\nSubscribers get one empty message on each topic. This cannot be undone.`)) await clear(false);
         else if (!r.topics.length) setMsg("Nothing matches.");
-      } else { setMsg(`Cleared ${r.topics.length}.`); await reload(); }
+      } else {
+        for (const k of r.topics) { const row = st.rows.get(k); if (row) row.gone = true; }
+        setMsg(`Cleared ${r.topics.length}.`); await reload();
+      }
     } catch (e) { setMsg(e); } finally { setBusy(false); }
   };
   if (err && !d) return html`<${Err} e=${err} />`;
-  return html`<${Panel} title="Retained" updated=${at} note=${d ? `Stale = stored, with no live message in the ${d.watching_for || "—"} orbit has watched. "Silent" counts from the topic's last live message and survives restarts.` : ""}
+  const now = Date.now();
+  const rows = [...st.rows].filter(([k, r]) => covers(f, k) && !r.out && (r.gone || !state || (r.data && r.data.state === state)));
+  const view = rows.slice(0, show);
+  return html`<${Panel} title="Retained" updated=${at} note=${d ? `In the order this page first saw each stored message; new ones join at the bottom. Stale = stored, with no live message in the ${d.watching_for || "—"} orbit has watched. ×N = the stored copy plus live messages.` : ""}
     right=${html`<div class="flex flex-wrap items-center gap-2">
       <${Seg} label="retained state" value=${state} onChange=${setState} options=${[["stale", "stale"], ["active", "active"], ["", "all"]]} />
       <select aria-label="silent for at least" value=${idle} onChange=${(e) => setIdle(e.target.value)} class="rounded border border-line bg-panel px-2 py-1 text-sm text-ink">
@@ -702,20 +914,21 @@ function Retained() {
     <${Stale} e=${err} />
     ${msg && html`<p class="mb-3 text-sm ${msg instanceof Error ? "text-bad" : "text-ink-2"}">${String(msg.message || msg)}</p>`}
     ${!d ? html`<${Loading} />` : !d.watching ? html`<p class="text-sm text-accent">Not watching topics.</p>` : html`
-    <p class="mb-3 text-sm text-ink-3"><span class="font-semibold text-ink">${num(d.stored)}</span> stored · <span class="text-bad">${num(d.stale)} stale</span> · <span class="text-ok">${num(d.active)} active</span> · ${num(d.bytes)} bytes${f ? " under " + f : ""}</p>
+    <p class="mb-3 text-sm text-ink-3"><span class="font-semibold text-ink">${num(d.stored)}</span> stored · <span class="text-bad">${num(d.stale)} stale</span> · <span class="text-ok">${num(d.active)} active</span> · ${bytes(d.bytes)}${f ? " under " + f : ""}${d.scan_note ? html` · <span class="text-accent">${d.scan_note}</span>` : ""}</p>
     <div class="mb-4 flex flex-wrap gap-2">${d.roots.slice(0, 24).map((r) => html`
       <button key=${r.root} type="button" onClick=${() => setF(r.root + "/#")} class="rounded border border-line px-2 py-1 text-left text-xs hover:border-accent">
         <span class="font-mono text-ink">${r.root}/#</span> <span class="ml-1 text-ink-3">${num(r.stored)}</span>${r.stale ? html`<span class="text-ink-3"> · </span><span class="text-bad">${num(r.stale)} stale</span>` : ""}</button>`)}</div>
-    ${d.topics.length === 0 ? html`<p class="text-sm text-ink-3">None.</p>` : html`
-    <div class="relative overflow-x-auto"><table class="stack w-full min-w-[640px] text-sm">
-      <thead><tr class="border-b border-line"><${Th}>topic</${Th}><${Th}>stored payload</${Th}><${Th} right>bytes</${Th}><${Th} right>live since watch</${Th}><${Th} right>last message</${Th}></tr></thead>
-      <tbody>${d.topics.map((t) => html`<tr key=${t.topic} class="border-b border-line align-top last:border-0">
-        <td data-label="topic" class="px-3 py-2 text-ink"><${Topic} t=${t.topic} /></td>
-        <td data-label="stored payload" class="min-w-48 px-3 py-2"><${Kv} text=${t.payload} /></td>
-        <td data-label="bytes" class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${t.bytes}</td>
-        <td data-label="live since watch" class="px-3 py-2 text-right font-mono tabular-nums text-ink-3">${num(t.live)}</td>
-        <td data-label="last message" class="whitespace-nowrap px-3 py-2 text-right text-ink-3" title=${t.last_seen ? new Date(t.last_seen).toLocaleString() : ""}>${t.last_seen ? ago(t.last_seen) : t.known_since ? "none since " + ago(t.known_since) : "—"}</td></tr>`)}</tbody>
-    </table></div>`}`}
+    ${rows.length === 0 ? html`<p class="text-sm text-ink-3">None.</p>` : html`
+    <div class="relative overflow-x-auto"><table class="stack w-full min-w-[720px] text-sm">
+      <thead><tr class="border-b border-line"><${Th}>topic</${Th}><${Th}>status</${Th}><${Th}>stored payload</${Th}><${Th} right>count</${Th}><${Th} right>last message</${Th}></tr></thead>
+      <tbody>${view.map(([k, r]) => { const t = r.data || {}; const [w, tone] = status(r, now); return html`<tr key=${k} class=${"border-b border-line align-top last:border-0" + bumpClass(r, now) + (r.gone ? " opacity-60" : "")}>
+        <td data-label="topic" class="px-3 py-2 text-ink"><${Topic} t=${k} /></td>
+        <td data-label="status" class="px-3 py-2"><${Tag} tone=${tone}>${w}</${Tag}></td>
+        <td data-label="stored payload" class="min-w-48 px-3 py-2">${r.gone ? html`<span class="text-ink-3">—</span>` : html`<${Kv} text=${t.payload} />`}</td>
+        <td data-label="count" class="px-3 py-2 text-right"><${Count} n=${t.count} /></td>
+        <td data-label="last message" class="whitespace-nowrap px-3 py-2 text-right text-ink-3" title=${t.last_seen ? new Date(t.last_seen).toLocaleString() : ""}>${t.last_seen ? ago(t.last_seen) : t.known_since ? "none since " + ago(t.known_since) : "—"}</td></tr>`; })}</tbody>
+    </table></div>
+    <${More} shown=${view.length} total=${rows.length} onMore=${() => setShow(show + 300)} />`}`}
   <//>`;
 }
 

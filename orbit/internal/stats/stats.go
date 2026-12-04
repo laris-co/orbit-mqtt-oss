@@ -277,6 +277,37 @@ type Snapshot struct {
 	Storage any `json:"storage,omitempty"`
 	// Blocked is what the broker refused since orbit started, by kind: publish, deliver, subscribe.
 	Blocked map[string]int64 `json:"blocked,omitempty"`
+	// Topics counts what orbit has seen on # (the dashboard's topic tiles).
+	Topics TopicCounts `json:"topics"`
+}
+
+// ActiveFor is how recent a live message must be for a topic to count as active.
+const ActiveFor = 2 * time.Minute
+
+// TopicCounts: Total topics orbit knows; Active had a live message (not a stored copy) in the
+// last ActiveFor; Stored hold a retained message as orbit has seen; Stale are stored with no live
+// message since orbit started watching.
+type TopicCounts struct {
+	Total  int `json:"total"`
+	Active int `json:"active"`
+	Stored int `json:"stored"`
+	Stale  int `json:"stale"`
+}
+
+func (h *Hub) topicCountsLocked(now time.Time) TopicCounts {
+	c := TopicCounts{Total: len(h.topics)}
+	for _, t := range h.topics {
+		if t.LastLive != nil && now.Sub(*t.LastLive) < ActiveFor {
+			c.Active++
+		}
+		if t.Stored {
+			c.Stored++
+			if t.Live == 0 {
+				c.Stale++
+			}
+		}
+	}
+	return c
 }
 
 // traffic is the $SYS subset worth showing; Mosquitto publishes them every sys_interval seconds.
@@ -287,6 +318,7 @@ var traffic = []string{
 	"load/messages/received/1min", "load/messages/sent/1min",
 	"load/bytes/received/1min", "load/bytes/sent/1min", "load/connections/1min",
 	"store/messages/count", "store/messages/bytes", "heap/current",
+	"retained messages/count", "clients/disconnected",
 }
 
 // Snapshot reads every number at once.
@@ -318,6 +350,7 @@ func (h *Hub) Snapshot() Snapshot {
 	if r := h.resourcesLocked(); r.Host != nil || len(r.Containers) > 0 {
 		s.Resources = &r
 	}
+	s.Topics = h.topicCountsLocked(time.Now())
 	h.mu.Unlock()
 	return s
 }
