@@ -34,6 +34,7 @@ import (
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/acl"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/admin"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/mcpserver"
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/mosqimport"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/oauth"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/ratelimit"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/stats"
@@ -111,7 +112,11 @@ func main() {
 		if pw := os.Getenv("ORBIT_METRICS_PASSWORD"); len(pw) >= 16 {
 			metrics = stats.Identity{User: metricsUser, Pass: pw}
 		}
-		mqtt := mqttRoutes{app: se.App, verifier: verifier, log: logAuth, web3: web3On, fails: fails, gate: gate, hub: hub, sys: sys, metrics: metrics}
+		subMode := os.Getenv("ORBIT_SUBSCRIBE")
+		if subMode != "" && subMode != "mosquitto" && subMode != "strict" {
+			se.App.Logger().Warn("ORBIT_SUBSCRIBE must be strict or mosquitto: using strict", "got", subMode)
+		}
+		mqtt := mqttRoutes{app: se.App, verifier: verifier, log: logAuth, web3: web3On, fails: fails, gate: gate, hub: hub, sys: sys, metrics: metrics, subAll: subMode == "mosquitto"}
 		se.Router.POST("/goauth/user", mqtt.user)
 		se.Router.POST("/goauth/superuser", mqtt.superuser)
 		se.Router.POST("/goauth/acl", mqtt.acl)
@@ -147,7 +152,7 @@ func main() {
 			Web3: web3On, LoginDomain: web3.Domain, WrongLoginsMin: maxFails,
 			MCPEnvToken: envTok != "", MCPEnvRead: envRead != "", PublicURL: publicURL, Broker: brokerURL, WatchTopics: hub.WatchTopics,
 			PasskeyRPID: os.Getenv("ORBIT_PASSKEY_RP_ID"), AuthLog: logAuth, BrokerConfigDir: confDir,
-			MsgLimit: msgLimit,
+			MsgLimit: msgLimit, SubscribeAll: mqtt.subAll,
 		}
 		admin.Routes(se, hub, settings)
 		mcpserver.Settings = settings
@@ -170,7 +175,7 @@ func main() {
 		return se.Next()
 	})
 
-	app.RootCmd.AddCommand(deviceCmd(app), walletCmd(app), ruleCmd(app), listCmd(app), proofCmd(), mcpCmd(app), versionCmd())
+	app.RootCmd.AddCommand(deviceCmd(app), walletCmd(app), ruleCmd(app), listCmd(app), proofCmd(), mcpCmd(app), versionCmd(), importMosqCmd(app))
 
 	if err := app.Start(); err != nil {
 		log.Fatal(err)
@@ -195,6 +200,10 @@ type mqttRoutes struct {
 	hub      *stats.Hub
 	sys      stats.Identity
 	metrics  stats.Identity // telegraf: may only write orbit/metrics/#; empty = no such login
+	// subAll: ORBIT_SUBSCRIBE=mosquitto. Grant every subscribe, as Mosquitto's acl_file does, and
+	// decide per delivered message (read). Clients that subscribe wider than their rules then get
+	// SUBACK 0 instead of 0x87, and still receive only what they may read.
+	subAll bool
 }
 
 type goAuthBody struct {
@@ -306,6 +315,9 @@ func (m mqttRoutes) acl(e *core.RequestEvent) error {
 	if store.IsSuperuser(m.app, user) {
 		m.hub.SeeACL(b.ClientID, user, b.Topic, b.Acc, true)
 		return allow(e)
+	}
+	if m.subAll && b.Acc == acl.AccSubscribe {
+		return allow(e) // delivery is still checked message by message (acc 1)
 	}
 	rules, err := store.RulesFor(m.app, user)
 	if err != nil {
@@ -425,6 +437,93 @@ func mcpCmd(app *pocketbase.PocketBase) *cobra.Command {
 			return mcpserver.RunStdio(c.Context(), app)
 		},
 	}
+}
+
+// importMosqCmd moves a Mosquitto broker's users and ACL into Orbit, keeping every password: the
+// mosquitto hashes are stored as they are and turn into bcrypt at each device's first good login.
+func importMosqCmd(app *pocketbase.PocketBase) *cobra.Command {
+	var passwd, aclFile, note string
+	var dry, replace bool
+	cmd := &cobra.Command{
+		Use:   "import-mosquitto --passwd FILE --acl FILE",
+		Short: "import users (keeping their passwords) and topic rules from Mosquitto files",
+		RunE: func(c *cobra.Command, args []string) error {
+			if passwd == "" && aclFile == "" {
+				return fmt.Errorf("give --passwd, --acl, or both")
+			}
+			var p mosqimport.Plan
+			if passwd != "" {
+				f, err := os.Open(passwd)
+				if err != nil {
+					return err
+				}
+				err = mosqimport.Passwords(f, store.IsMosquittoHash, &p)
+				f.Close()
+				if err != nil {
+					return err
+				}
+			}
+			if aclFile != "" {
+				f, err := os.Open(aclFile)
+				if err != nil {
+					return err
+				}
+				err = mosqimport.ACL(f, &p)
+				f.Close()
+				if err != nil {
+					return err
+				}
+			}
+			mode := "import"
+			if dry {
+				mode = "dry run (nothing written)"
+			}
+			fmt.Printf("%s: %d users, %d rules, %d lines skipped\n", mode, len(p.Users), len(p.Rules), len(p.Skipped))
+			var added, kept, rules, dup int
+			for _, u := range p.Users {
+				if dry {
+					fmt.Printf("  user   %s\n", u.Name)
+					continue
+				}
+				wrote, err := store.SetDeviceHash(app, u.Name, u.Hash, note, replace)
+				if err != nil {
+					return fmt.Errorf("user %s: %w", u.Name, err)
+				}
+				if wrote {
+					added++
+				} else {
+					kept++
+				}
+			}
+			for _, r := range p.Rules {
+				if dry {
+					fmt.Printf("  rule   %-24s %-9s %s\n", r.Who, r.Access, r.Pattern)
+					continue
+				}
+				if err := store.AddRule(app, r.Who, r.Pattern, r.Access); err != nil {
+					if strings.Contains(err.Error(), "UNIQUE") || strings.Contains(err.Error(), "unique") || strings.Contains(err.Error(), "validation_not_unique") {
+						dup++
+						continue
+					}
+					return fmt.Errorf("acl line %d: %w", r.Line, err)
+				}
+				rules++
+			}
+			for _, s := range p.Skipped {
+				fmt.Printf("  skip   %s:%d  %s\n", s.File, s.Line, s.Why)
+			}
+			if !dry {
+				fmt.Printf("users: %d written, %d already in Orbit left as they are (--replace to overwrite)\nrules: %d added, %d already there\n", added, kept, rules, dup)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&passwd, "passwd", "", "Mosquitto password file (username:$7$... per line)")
+	cmd.Flags().StringVar(&aclFile, "acl", "", "Mosquitto ACL file (user / topic / pattern lines)")
+	cmd.Flags().StringVar(&note, "note", "imported from mosquitto", "note on each imported device")
+	cmd.Flags().BoolVar(&dry, "dry-run", false, "print what would be imported, write nothing")
+	cmd.Flags().BoolVar(&replace, "replace", false, "overwrite devices that already exist in Orbit")
+	return cmd
 }
 
 // versionCmd prints the build, same as orbit_version.

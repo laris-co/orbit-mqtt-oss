@@ -103,6 +103,7 @@ type Settings struct {
 	AuthLog         bool   `json:"auth_log"`
 	BrokerConfigDir string `json:"broker_config_dir"`
 	MsgLimit        int64  `json:"msg_limit_per_min"`
+	SubscribeAll    bool   `json:"subscribe_mosquitto"` // ORBIT_SUBSCRIBE=mosquitto
 }
 
 // Routes registers the API on r. settings is fixed at start.

@@ -49,6 +49,7 @@ services:
       ORBIT_LOGIN_DOMAIN: ${ORBIT_LOGIN_DOMAIN:-}   # first line devices sign, "<domain> login"
       ORBIT_MCP_TOKEN: ${ORBIT_MCP_TOKEN:-}         # optional: 32+ chars, every MCP scope; or make tokens in /orbit#mcp
       ORBIT_MCP_TOKEN_READONLY: ${ORBIT_MCP_TOKEN_READONLY:-}  # optional: 32+ chars, read-only MCP
+      ORBIT_SUBSCRIBE: ${ORBIT_SUBSCRIBE:-strict}   # strict, or mosquitto (grant every subscribe, check each message) when moving from Mosquitto
       ORBIT_PUBLIC_URL: ${ORBIT_PUBLIC_URL:-}       # https://host people use; set = OAuth for MCP (claude.ai connectors)
       ORBIT_MCP_LOG_DAYS: ${ORBIT_MCP_LOG_DAYS:-30} # MCP call history kept
       ORBIT_LOGIN_FAILS: ${ORBIT_LOGIN_FAILS:-10}   # wrong logins per username per minute, then refused

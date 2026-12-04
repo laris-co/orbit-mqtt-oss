@@ -85,7 +85,50 @@ func CheckPassword(app core.App, username, password string) bool {
 		_ = bcrypt.CompareHashAndPassword(dummyHash, []byte(password))
 		return false
 	}
-	return bcrypt.CompareHashAndPassword([]byte(rec.GetString("hash")), []byte(password)) == nil
+	h := rec.GetString("hash")
+	if strings.HasPrefix(h, "$7$") || strings.HasPrefix(h, "$6$") {
+		// imported from a mosquitto password file: check it the mosquitto way once, then keep bcrypt
+		if !checkMosquittoHash(h, password) {
+			return false
+		}
+		if b, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost); err == nil {
+			rec.Set("hash", string(b))
+			if err := app.Save(rec); err != nil {
+				app.Logger().Warn("orbit: could not save the bcrypt hash after a mosquitto-hash login", "user", username, "err", err)
+			}
+		}
+		return true
+	}
+	return bcrypt.CompareHashAndPassword([]byte(h), []byte(password)) == nil
+}
+
+// SetDeviceHash creates a device with a hash made elsewhere (a mosquitto password file). An
+// existing device is left as it is unless replace is true. Returns whether it wrote.
+func SetDeviceHash(app core.App, username, hash, note string, replace bool) (bool, error) {
+	if strings.ContainsAny(username, "/+#") || username == "*" || username == "" {
+		return false, errors.New("username may not be empty, contain / + # or be *")
+	}
+	if !IsMosquittoHash(hash) {
+		return false, errors.New("not a mosquitto $7$ or $6$ hash")
+	}
+	col, err := app.FindCollectionByNameOrId(Devices)
+	if err != nil {
+		return false, err
+	}
+	rec, err := app.FindFirstRecordByData(Devices, "username", username)
+	if err == nil && !replace {
+		return false, nil
+	}
+	if err != nil {
+		rec = core.NewRecord(col)
+		rec.Set("username", username)
+	}
+	rec.Set("hash", hash)
+	if note != "" {
+		rec.Set("note", note)
+	}
+	rec.Set("disabled", false)
+	return true, app.Save(rec)
 }
 
 // WalletAllowed reports whether a wallet address is on Orbit's own whitelist.

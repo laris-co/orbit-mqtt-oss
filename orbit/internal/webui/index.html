@@ -516,6 +516,7 @@ function Config() {
     ["MCP OAuth (claude.ai)", o.public_url ? "on, issuer " + o.public_url : "off: set ORBIT_PUBLIC_URL"],
     ["broker for stats", o.broker || "not set"],
     ["topic watching", o.watch_topics ? "on" : "off"],
+    ["subscribe check", o.subscribe_mosquitto ? "mosquitto: every subscribe granted, each message checked (ORBIT_SUBSCRIBE=mosquitto)" : "strict: a filter wider than the rules is refused"],
     ["passkey host", o.passkey_rp_id || "localhost"],
     ["auth log", o.auth_log ? "on (never passwords)" : "off"],
     ["message limit (flag only)", o.msg_limit_per_min ? o.msg_limit_per_min.toLocaleString() + " per minute per login" : "not set"],

@@ -249,6 +249,28 @@ Measured on a test deploy with `mosquitto_pub`/`mosquitto_sub` round trips:
 Clients behind Cloudflare should use a keepalive of 60 s or less. `max_keepalive` (600) is broker-wide, so
 it is not lowered for them: a v3.1.1 device asking for more than the maximum is refused outright.
 
+## Moving from Mosquitto
+
+Users keep their passwords: Orbit reads Mosquitto's hashes (`$7$` PBKDF2-SHA512 from mosquitto 2,
+`$6$` from mosquitto 1), checks a login the Mosquitto way once, and saves it as bcrypt.
+
+```
+docker compose exec -T orbit sh -c 'umask 077; cat > /tmp/passwd' < passwd
+docker compose exec -T orbit sh -c 'umask 077; cat > /tmp/acl' < acl.conf
+docker compose exec orbit orbit import-mosquitto --passwd /tmp/passwd --acl /tmp/acl --dry-run
+docker compose exec orbit orbit import-mosquitto --passwd /tmp/passwd --acl /tmp/acl
+docker compose exec orbit rm /tmp/passwd /tmp/acl
+```
+
+- `user` / `topic` / `pattern` lines become rules (`pattern` = every user). Lines for anonymous
+  clients, `%u`/`%c` on a `topic` line (literal in Mosquitto), and duplicates are skipped and listed
+  with their line number. Devices already in Orbit are left alone unless `--replace`.
+- Set `ORBIT_SUBSCRIBE=mosquitto` to answer subscribes the way Mosquitto's acl_file does: every
+  subscribe is granted and each delivered message is checked. The default, `strict`, refuses a
+  filter wider than the rules (SUBACK 0x87), which some clients treat as an error.
+- `scripts/acl-compare.py` checks every publish and delivery decision against a real Mosquitto with
+  the same acl.conf, before you switch.
+
 ## Version
 
 Orbit uses CalVer: `v{yy}.{m}.{d}` for a stable cut, `v{yy}.{m}.{d}-alpha.{HMM}` in between (Bangkok
@@ -283,6 +305,7 @@ Which Orbit is running:
 | `ORBIT_MCP_TOKEN` | empty | optional fixed MCP token, 32+ chars, every scope |
 | `ORBIT_MCP_TOKEN_READONLY` | empty | optional fixed MCP token, 32+ chars, read only |
 | `ORBIT_PUBLIC_URL` | empty | the https address people use; set = OAuth for MCP (claude.ai connectors) |
+| `ORBIT_SUBSCRIBE` | `strict` | `mosquitto` = grant every subscribe, check each delivered message (as Mosquitto's acl_file) |
 | `ORBIT_MCP_LOG_DAYS` | 30 | MCP call history kept |
 | `ORBIT_PASSKEY_RP_ID` | empty | host name for fingerprint (passkey) sign-in to `/_/` |
 | `ORBIT_PASSKEY_ORIGINS` | empty | its full origin, e.g. `https://mqtt.example.com` |
