@@ -48,6 +48,8 @@
   input[type="checkbox"] { accent-color: var(--color-accent); }
   ::selection { background: color-mix(in oklch, var(--color-accent) 38%, transparent); color: var(--color-ink); }
   input, textarea { caret-color: var(--color-accent); }
+  /* the row under the pointer: a long table is read across */
+  tbody > tr:hover > td { background: color-mix(in oklch, var(--color-raise) 55%, transparent); }
   @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: 0ms !important; animation: none !important; } }
 }
 </style>
@@ -99,10 +101,12 @@ const num = (v) => (v === undefined || v === null || v === "" ? "–" : isNaN(+v
 // ── pieces ──────────────────────────────────────────────────────────────────────────────────
 const Panel = ({ title, note, right, children }) => html`
   <section class="rounded-lg border border-line bg-panel">
-    <header class="flex flex-wrap items-baseline gap-x-4 gap-y-2 border-b border-line px-5 py-3">
-      <h2 class="text-base font-semibold text-ink">${title}</h2>
-      ${note && html`<p class="text-sm text-ink-3">${note}</p>`}
-      ${right && html`<div class="ml-auto flex items-center gap-2">${right}</div>`}
+    <header class="border-b border-line px-5 py-3">
+      <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
+        <h2 class="text-base font-semibold text-ink">${title}</h2>
+        ${right && html`<div class="ml-auto flex items-center gap-2">${right}</div>`}
+      </div>
+      ${note && html`<p class="mt-1 max-w-[78ch] text-sm leading-6 text-ink-3">${note}</p>`}
     </header>
     <div class="p-5">${children}</div>
   </section>`;
@@ -197,7 +201,7 @@ function Usage() {
     ${containers.length > 0 && html`<div class="overflow-x-auto"><table class="w-full min-w-[640px] text-sm">
       <thead><tr class="border-b border-line"><${Th}>container</${Th}><${Th} right>CPU</${Th}><${Th}>last hour</${Th}><${Th} right>memory</${Th}><${Th}>last hour</${Th}></tr></thead>
       <tbody>${containers.map((u) => html`<tr key=${u.name} class="border-b border-line last:border-0">
-        <td class="px-3 py-2" title=${u.name}><span class="font-medium text-ink">${short[u.name]}</span><span class="block font-mono text-xs text-ink-3">${u.name}</span></td>
+        <td class="px-3 py-2" title=${u.name}><span class="font-medium text-ink">${short[u.name]}</span><span class="block font-mono text-[13px] text-ink-3">${u.name}</span></td>
         <td class="px-3 py-2 text-right font-mono tabular-nums text-ink">${u.cpu_percent.toFixed(1)}%</td>
         <td class="px-3 py-2"><${Spark} points=${d.history[u.name]} k="cpu" /></td>
         <td class="px-3 py-2 text-right font-mono tabular-nums text-ink">${Math.round(u.mem_mb).toLocaleString()} MB</td>
@@ -234,7 +238,7 @@ function Overview() {
     <${Panel} title="Host" note="The machine itself, then this stack's containers. From telegraf every 10 s. Container CPU is per core: 100% = one core busy.">
       <${Usage} />
     <//>
-    ${s.storage && html`<${Panel} title="Storage" note="What orbit keeps on disk (data.db, and PocketBase's request log), the room left, and the broker's retained and queued messages. Every list has a day limit and a row cap; under the floor orbit stops storing client events."
+    ${s.storage && html`<${Panel} title="Storage" note="What orbit keeps on disk and the room left. Every list has a day limit and a row cap."
       right=${s.storage.low ? html`<${Tag} tone="bad">disk low: events not stored</${Tag}>` : html`<${Tag} tone="ok">room ok</${Tag}>`}>
       <${Strip} items=${[
         ["orbit data", bytes(s.storage.data_bytes), "data " + bytes((s.storage.files || {})["data.db"] || 0) + " · log " + bytes((s.storage.files || {})["auxiliary.db"] || 0)],
@@ -298,7 +302,7 @@ function Users() {
           <tr key=${u.name} class=${"border-b border-line align-top " + (open === u.name ? "bg-raise" : "")}>
             <td class="min-w-44 px-3 py-2"><button type="button" aria-expanded=${open === u.name} onClick=${() => setOpen(open === u.name ? "" : u.name)} class="text-left">
               <span class="break-all font-mono text-ink underline decoration-line underline-offset-4 hover:decoration-accent">${u.name}</span></button>
-              ${u.note && html`<div class="mt-0.5 max-w-64 text-xs text-ink-3">${u.note}</div>`}</td>
+              ${u.note && html`<div class="mt-0.5 max-w-64 text-[13px] text-ink-3">${u.note}</div>`}</td>
             <td class="px-3 py-2"><div class="flex flex-wrap gap-1"><${Tag}>${u.kind}</${Tag}>
               ${u.superuser && html`<${Tag} tone="accent">superuser</${Tag}>`}
               ${u.kind !== "unknown" && (u.disabled ? html`<${Tag} tone="bad">disabled</${Tag}>` : html`<${Tag} tone="ok">enabled</${Tag}>`)}</div></td>
@@ -331,7 +335,7 @@ function UserDetail({ user }) {
         <thead><tr class="border-b border-line"><${Th}>client id</${Th}><${Th}>now</${Th}><${Th} right>ok / refused</${Th}><${Th} right>connects / drops</${Th}><${Th} right>last</${Th}></tr></thead>
         <tbody>${c.map((x) => html`<tr key=${x.clientid} class=${"border-b border-line align-top last:border-0 " + (cid === x.clientid ? "bg-raise" : "")}>
           <td class="min-w-48 px-3 py-2"><button type="button" aria-pressed=${cid === x.clientid} onClick=${() => setCid(cid === x.clientid ? "" : x.clientid)} class="break-all text-left font-mono text-ink underline decoration-line underline-offset-4 hover:decoration-accent">${x.clientid || "(empty)"}</button>
-            ${x.addr && html`<div class="mt-0.5 font-mono text-xs text-ink-3">${x.addr}</div>`}${x.ended && html`<div class="mt-0.5 text-xs text-ink-3">last ended: ${x.ended}</div>`}</td>
+            ${x.addr && html`<div class="mt-0.5 font-mono text-[13px] text-ink-3">${x.addr}</div>`}${x.ended && html`<div class="mt-0.5 text-[13px] text-ink-3">last ended: ${x.ended}</div>`}</td>
           <td class="px-3 py-2">${st(x)}</td>
           <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${num(x.logins_ok)} / ${num(x.logins_bad)}</td>
           <td class="px-3 py-2 text-right font-mono tabular-nums text-ink-2">${num(x.connects)} / ${num(x.drops)}</td>
@@ -346,7 +350,7 @@ function UserDetail({ user }) {
           <td class="whitespace-nowrap px-3 py-2 text-ink-3" title=${new Date(x.t).toLocaleString()}>${ago(x.t)}</td>
           <td class="whitespace-nowrap px-3 py-2"><${Tag} tone=${(KIND[x.kind] || [0, "plain"])[1]}>${(KIND[x.kind] || [x.kind])[0]}</${Tag}></td>
           <td class="min-w-40 break-all px-3 py-2 font-mono text-xs text-ink-2">${x.clientid}</td>
-          <td class="px-3 py-2 text-xs text-ink-3">${x.kind.startsWith("login") ? "" : x.detail}</td></tr>`)}</tbody>
+          <td class="px-3 py-2 text-[13px] text-ink-3">${x.kind.startsWith("login") ? "" : x.detail}</td></tr>`)}</tbody>
       </table></div>`}</div>
   </div>`;
 }
@@ -374,10 +378,10 @@ function Acl() {
       <div class="mt-3"><${Err} e=${msg} /></div>
     <//>
     <${Check} />
-    <${Panel} title="Rules" note=${list ? `${total} rules for ${list.length} names. The broker reads them from a file orbit writes within 2 s of a change; an answer it already gave stays cached up to 60 s.` : ""}
+    <${Panel} title="Rules" note=${list ? `${total} rules for ${list.length} names. A change reaches the broker within 2 s; an answer it already gave stays cached up to 60 s.` : ""}
       right=${html`<${Input} aria-label="filter rules" placeholder="user or topic" value=${q} onInput=${(e) => setQ(e.target.value)} class="w-48 font-mono" />`}>
       ${list === null ? html`<${Loading} />` : rows.length === 0 ? html`<p class="text-sm text-ink-3">No rules match.</p>` : html`<div class="space-y-4">
-        ${rows.map((e) => html`<${Entry} key=${e.kind + e.name} e=${e} onDelRule=${delRule} reload=${reload} setMsg=${setMsg} />`)}</div>`}
+        ${rows.map((e) => html`<${Entry} key=${e.kind + e.name} e=${e} onDelRule=${delRule} reload=${reload} setMsg=${setMsg} startOpen=${rows.length <= 4 || !!q} />`)}</div>`}
     <//>
     <${Blocked} />
   </div>`;
@@ -389,7 +393,7 @@ function Blocked() {
   const [d, err] = usePoll(() => api("/blocked?limit=50&days=" + days), 10000, [days]);
   if (err && !d) return html`<${Err} e=${err} />`;
   const tot = (d && d.total) || {};
-  return html`<${Panel} title="Blocked" note="Counted by the broker for every refusal, cached answers too, and sent here every 10 s. Publish = a message dropped at the door. Deliver = a message a subscriber may not read."
+  return html`<${Panel} title="Blocked" note="What the broker refused, counted at the broker. Dropped = a publish refused at the door. Refused delivery = a message a subscriber may not read."
     right=${html`<select aria-label="period" value=${days} onChange=${(e) => setDays(e.target.value)} class="rounded border border-line bg-panel px-2 py-1 text-sm text-ink">
       ${[["1", "today"], ["7", "7 days"], ["30", "30 days"]].map(([k, label]) => html`<option key=${k} value=${k}>${label}</option>`)}</select>`}>
     <${Stale} e=${err} />
@@ -431,25 +435,31 @@ function CopyBtn({ text }) {
   return html`<${Btn} kind="ghost" onClick=${copy} aria-live="polite">${st || "Copy"}</${Btn}>`;
 }
 
-function Entry({ e, onDelRule, reload, setMsg }) {
+function Entry({ e, onDelRule, reload, setMsg, startOpen }) {
+  // many logins: one line each (name, state, how many rules), opened by a click or by the filter
+  const [open, setOpen] = useState(startOpen);
+  useEffect(() => { setOpen(startOpen); }, [startOpen]);
+  const denies = e.rules.filter((r) => r.access === "deny").length;
   const [pattern, setPattern] = useState(e.kind === "everyone" ? "" : "acme/%u/#");
   const [access, setAccess] = useState("readwrite");
   const login = e.kind === "device" || e.kind === "wallet"; // "everyone" and "no login" have only rules
   const addRule = async (ev) => { ev.preventDefault(); try { await api("/rules", { method: "POST", body: { who: e.name, pattern, access } }); await reload(); } catch (x) { setMsg(x); } };
   return html`<section class=${"rounded-lg border bg-panel " + (e.disabled ? "border-bad" : "border-line")}>
-    <header class="flex flex-wrap items-center gap-2 border-b border-line px-5 py-3">
-      <h3 class="min-w-0 truncate font-mono text-base text-ink">${e.name}</h3>
+    <header class=${"flex flex-wrap items-center gap-2 px-5 py-3 " + (open ? "border-b border-line" : "")}>
+      <h3 class="min-w-0 truncate font-mono text-base text-ink"><button type="button" aria-expanded=${open} onClick=${() => setOpen(!open)} class="inline-flex items-center gap-2 text-left hover:text-accent">
+        <svg aria-hidden="true" viewBox="0 0 16 16" class=${"size-3.5 shrink-0 text-ink-3 transition-transform duration-150 " + (open ? "rotate-90" : "")}><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" /></svg>${e.name}</button></h3>
       <${Tag}>${e.kind}</${Tag}>
       ${e.superuser && html`<${Tag} tone="accent">superuser</${Tag}>`}
       ${e.kind === "no login" && html`<span class="min-w-0 text-sm text-ink-3">rules for a name with no device or wallet: they match nobody until one is added</span>`}
       ${login && (e.disabled ? html`<${Tag} tone="bad">disabled</${Tag}>` : html`<${Tag} tone="ok">enabled</${Tag}>`)}
       ${e.note && html`<span class="min-w-0 truncate text-sm text-ink-3">${e.note}</span>`}
       ${e.superuser && html`<span class="min-w-0 text-sm text-ink-3">passes every rule, deny included</span>`}
+      <span class="ml-auto whitespace-nowrap text-sm text-ink-3"><span class="font-mono tabular-nums text-ink-2">${e.rules.length}</span> ${e.rules.length === 1 ? "rule" : "rules"}${denies ? html` · <span class="font-mono tabular-nums text-bad">${denies}</span> deny` : ""}</span>
     </header>
-    <div class="px-5 py-3">
+    ${open && html`<div class="px-5 py-3">
       <table class="w-full text-sm"><tbody>
         ${e.rules.map((r) => html`<tr key=${r.id} class="border-b border-line last:border-0">
-          <td class="w-28 py-2"><span class=${"font-medium " + (r.access === "deny" ? "text-bad" : "text-accent")}>${r.access}</span></td>
+          <td class="w-28 py-2 pl-2"><span class=${"font-medium " + (r.access === "deny" ? "text-bad" : "text-accent")}>${r.access}</span></td>
           <td class="py-2 text-ink"><${Topic} t=${r.pattern} /></td>
           <td class="py-2 text-right"><button class="rounded px-2 py-1 text-sm text-ink-3 hover:text-bad" onClick=${() => onDelRule(r.id)} aria-label=${"delete rule " + r.pattern}>Delete</button></td></tr>`)}
         ${e.rules.length === 0 && html`<tr><td class="py-2 text-ink-3" colspan="3">No rules: this login can use no topic.</td></tr>`}
@@ -459,7 +469,7 @@ function Entry({ e, onDelRule, reload, setMsg }) {
         <${Input} aria-label="topic filter" value=${pattern} onInput=${(x) => setPattern(x.target.value)} placeholder="topic filter: + # %u %c" class="min-w-48 flex-1 font-mono" required />
         <${Btn} kind="ghost" type="submit">Add rule</${Btn}>
       </form>
-    </div>
+    </div>`}
   </section>`;
 }
 
@@ -485,7 +495,7 @@ function Clients() {
     <div class="overflow-x-auto"><table class="w-full min-w-[860px] text-sm">
       <thead><tr class="border-b border-line"><${Th}>state</${Th}><${Th}>client id</${Th}><${Th}>username</${Th}><${Th}>from</${Th}><${Th}>last login</${Th}><${Th}>last topic check</${Th}><${Th} right>last seen</${Th}></tr></thead>
       <tbody>${d.clients.map((c) => html`<tr key=${c.clientid + "\u0000" + c.username} class="border-b border-line align-top last:border-0">
-        <td class="whitespace-nowrap px-3 py-2">${stateTag(c)}${c.state ? html`<div class="mt-1 text-xs text-ink-3">${ago(c.since)}</div>` : ""}${c.ended ? html`<div class="mt-1 max-w-44 whitespace-normal text-xs text-ink-3">${c.ended}</div>` : ""}</td>
+        <td class="whitespace-nowrap px-3 py-2">${stateTag(c)}${c.state ? html`<div class="mt-1 text-[13px] text-ink-3">${ago(c.since)}</div>` : ""}${c.ended ? html`<div class="mt-1 max-w-44 whitespace-normal text-[13px] text-ink-3">${c.ended}</div>` : ""}</td>
         <td class="break-all px-3 py-2 font-mono text-ink">${c.clientid || html`<span class="text-ink-3">(empty)</span>`}</td>
         <td class="break-all px-3 py-2 font-mono text-ink-2">${c.username || html`<span class="text-ink-3">–</span>`}</td>
         <td class="px-3 py-2 font-mono text-xs text-ink-2">${c.addr ? html`${c.addr}<div class="mt-1 font-sans text-ink-3">MQTT ${c.mqtt || "?"} · keepalive ${c.keepalive} s</div>` : html`<span class="text-ink-3">–</span>`}</td>
@@ -502,7 +512,7 @@ function Timings() {
   if (err && !d) return html`<${Err} e=${err} />`;
   const f = (v) => (v >= 100 ? Math.round(v).toLocaleString() : v >= 10 ? v.toFixed(1) : v.toFixed(2));
   const slow = (v) => (v >= 100 ? "text-bad" : v >= 10 ? "text-accent" : "text-ink-2");
-  return html`<${Panel} title="Timings" note=${d ? "Every HTTP route, slow function and MCP call since " + new Date(d.since).toLocaleString() + ". Most total time first. Times in ms; percentiles are bucket edges (at most this)." : ""}>
+  return html`<${Panel} title="Timings" note=${d ? "Since " + new Date(d.since).toLocaleString() + ". Most total time first, times in ms." : ""}>
     <${Stale} e=${err} />
     ${!d ? html`<${Loading} />` : d.rows.length === 0 ? html`<p class="text-sm text-ink-3">Nothing timed yet.</p>` : html`
     <p class="mb-3 text-sm text-ink-3"><span class="font-mono">http POST /goauth/acl</span> is the broker asking orbit about one topic: it should stay near zero calls a minute, the ACL file answers the rest inside the broker.</p>
@@ -624,7 +634,7 @@ function Retained() {
     } catch (e) { setMsg(e); } finally { setBusy(false); }
   };
   if (err && !d) return html`<${Err} e=${err} />`;
-  return html`<${Panel} title="Retained" note=${d ? `Mosquitto keeps no date for a retained message. Stale = stored, and no live message on the topic in the ${d.watching_for || "–"} orbit has watched. Orbit keeps the time of each topic's last live message, so "silent ≥ 12 h" works across restarts.` : ""}
+  return html`<${Panel} title="Retained" note=${d ? `Stale = stored, with no live message in the ${d.watching_for || "–"} orbit has watched. "Silent" counts from the topic's last live message and survives restarts.` : ""}
     right=${html`<div class="flex flex-wrap items-center gap-2">
       <div class="flex gap-1" role="group" aria-label="retained state">${[["stale", "stale"], ["active", "active"], ["", "all"]].map(([k, label]) => html`
         <button key=${k} type="button" aria-pressed=${state === k} onClick=${() => setState(k)}
@@ -639,7 +649,7 @@ function Retained() {
     <p class="mb-3 text-sm text-ink-3"><span class="font-semibold text-ink">${num(d.stored)}</span> stored · <span class="text-bad">${num(d.stale)} stale</span> · <span class="text-ok">${num(d.active)} active</span> · ${num(d.bytes)} bytes${f ? " under " + f : ""}</p>
     <div class="mb-4 flex flex-wrap gap-2">${d.roots.slice(0, 24).map((r) => html`
       <button key=${r.root} type="button" onClick=${() => setF(r.root + "/#")} class="rounded border border-line px-2 py-1 text-left text-xs hover:border-accent">
-        <span class="font-mono text-ink">${r.root}/#</span> <span class="text-ink-3">${num(r.stored)}</span>${r.stale ? html` <span class="text-bad">${num(r.stale)} stale</span>` : ""}</button>`)}</div>
+        <span class="font-mono text-ink">${r.root}/#</span> <span class="ml-1 text-ink-3">${num(r.stored)}</span>${r.stale ? html`<span class="text-ink-3"> · </span><span class="text-bad">${num(r.stale)} stale</span>` : ""}</button>`)}</div>
     ${d.topics.length === 0 ? html`<p class="text-sm text-ink-3">None.</p>` : html`
     <div class="overflow-x-auto"><table class="w-full min-w-[640px] text-sm">
       <thead><tr class="border-b border-line"><${Th}>topic</${Th}><${Th}>stored payload</${Th}><${Th} right>bytes</${Th}><${Th} right>live since watch</${Th}><${Th} right>last message</${Th}></tr></thead>
@@ -796,7 +806,7 @@ function App() {
     <aside class="flex flex-col border-b border-line bg-panel lg:sticky lg:top-0 lg:h-dvh lg:border-b-0 lg:border-r">
       <a href="#overview" aria-label="Orbit MQTT, home (Overview)" class="group mx-2 mt-2 mb-1 flex items-center gap-3 rounded-md px-3 py-2 transition-colors duration-150 hover:bg-raise">
         <span aria-hidden="true" class="h-2.5 w-2.5 shrink-0 rounded-full bg-accent"></span>
-        <span class="min-w-0"><span class="block font-semibold text-ink">Orbit MQTT</span><span class="block truncate font-mono text-xs text-ink-3 group-hover:text-ink-2">${location.host}</span></span>
+        <span class="min-w-0"><span class="block font-semibold text-ink">Orbit MQTT</span><span class="block truncate font-mono text-[13px] text-ink-3 group-hover:text-ink-2">${location.host}</span></span>
       </a>
       <nav aria-label="sections" class="flex gap-1 overflow-x-auto px-3 pb-3 lg:flex-col lg:overflow-visible">
         ${TABS.map(([k, l]) => html`<a key=${k} href=${"#" + k} aria-current=${tab === k ? "page" : undefined}
@@ -804,7 +814,7 @@ function App() {
           <span aria-hidden="true" class=${"h-1.5 w-1.5 shrink-0 rounded-full " + (tab === k ? "bg-accent" : "bg-transparent")}></span>${l}</a>`)}
       </nav>
       <a href="/_/" class="mt-auto hidden px-5 pt-4 pb-1 text-sm text-ink-3 hover:text-ink lg:flex lg:items-center lg:gap-1.5">PocketBase admin <svg aria-hidden="true" viewBox="0 0 16 16" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h7v7M13 3 4 12" /></svg></a>
-      ${ver && html`<a href="#config" title="About this Orbit (Config)" class="hidden px-5 pb-4 font-mono text-xs text-ink-3 hover:text-ink lg:block">v${ver}</a>`}
+      ${ver && html`<a href="#config" title="About this Orbit (Config)" class="hidden px-5 pb-4 font-mono text-[13px] text-ink-3 hover:text-ink lg:block">v${ver}</a>`}
     </aside>
     <main class="min-w-0 px-4 py-6 sm:px-8 lg:py-8">
       <div class="mx-auto max-w-6xl">
