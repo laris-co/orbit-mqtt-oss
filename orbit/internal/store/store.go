@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sort"
 	"strings"
 
 	"github.com/pocketbase/dbx"
@@ -260,21 +261,36 @@ func List(app core.App) ([]Entry, error) {
 		}
 		return []RuleView{}
 	}
-	var out []Entry
+	out := []Entry{}
+	seen := map[string]bool{"*": true}
 	devices, _ := app.FindAllRecords(Devices)
 	for _, d := range devices {
 		u := d.GetString("username")
+		seen[u] = true
 		out = append(out, Entry{Kind: "device", Name: u, Note: d.GetString("note"),
 			Superuser: d.GetBool("superuser"), Disabled: d.GetBool("disabled"), Rules: rulesOf(u)})
 	}
 	wallets, _ := app.FindAllRecords(Wallets)
 	for _, w := range wallets {
 		a := w.GetString("address")
+		seen[a] = true
 		out = append(out, Entry{Kind: "wallet", Name: a, Note: w.GetString("note"),
 			Disabled: w.GetBool("disabled"), Rules: rulesOf(a)})
 	}
 	if len(byWho["*"]) > 0 {
 		out = append(out, Entry{Kind: "everyone", Name: "*", Rules: byWho["*"]})
+	}
+	// rules naming no device or wallet (made before the login, or left by an old one): they match
+	// nobody today, but they would the moment someone adds that name, so they must show
+	var orphans []string
+	for w := range byWho {
+		if !seen[w] {
+			orphans = append(orphans, w)
+		}
+	}
+	sort.Strings(orphans)
+	for _, w := range orphans {
+		out = append(out, Entry{Kind: "no login", Name: w, Rules: byWho[w]})
 	}
 	return out, nil
 }
