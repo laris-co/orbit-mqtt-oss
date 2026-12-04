@@ -47,7 +47,13 @@ type seenIn struct {
 var knownTool = map[string]bool{"orbit_telemetry": true, "orbit_list": true, "orbit_version": true, "orbit_config": true,
 	"orbit_stats": true, "acl_check": true, "orbit_clients": true, "orbit_rates": true, "orbit_topics": true,
 	"device_add": true, "device_remove": true, "user_enable": true, "wallet_add": true, "wallet_remove": true,
-	"rule_add": true, "rule_remove": true, "retained_list": true, "retained_clear": true, "user_activity": true, "client_history": true}
+	"rule_add": true, "rule_remove": true, "retained_list": true, "retained_clear": true, "user_activity": true, "client_history": true, "blocked_list": true}
+
+type blockedIn struct {
+	Username string `json:"username,omitempty" jsonschema:"one login; empty = every login"`
+	Days     int    `json:"days,omitempty" jsonschema:"how many days back, today included (default 1)"`
+	Limit    int    `json:"limit,omitempty" jsonschema:"at most this many topics (default 100)"`
+}
 
 type activityIn struct {
 	Username string `json:"username,omitempty" jsonschema:"one login: adds its client ids; empty = every login"`
@@ -321,6 +327,17 @@ func New(app core.App, hub *stats.Hub, sc Scopes) *mcp.Server {
 				ev = []store.ClientEvent{}
 			}
 			return nil, historyOut{ev}, err
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "blocked_list",
+		Description: "What the broker refused, counted at the broker (cached answers too): publish = a message dropped at the door, deliver = a message a subscriber may not read, subscribe. rules: totals per login and rule over the last days (the deny rule that matched, or that no rule allows the topic); rows: the same per day (UTC), kept in orbit's database; topics: the topics refused most since orbit started; total: since then. Needs the broker image with the refusal counter (counting=false otherwise). HTTP only.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in blockedIn) (*mcp.CallToolResult, admin.BlockedReport, error) {
+			if hub == nil {
+				return nil, admin.BlockedReport{}, fmt.Errorf("the counts live in the running server: use MCP over HTTP (/mcp)")
+			}
+			r, err := admin.Blocked(app, hub, in.Username, in.Days, limitOf(in.Limit))
+			return nil, r, err
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "retained_list",

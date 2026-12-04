@@ -3,7 +3,7 @@
 # go-auth.so is rebuilt from the 3.0.0 source with go-auth-orbit.patch: the "files" backend
 # replaces its rules on reload (upstream only adds, so a removed rule stayed allowed until a
 # restart), reloads when the ACL file changes, and its no is final for a login the file names
-# (upstream asks the next backend, so every refused message cost an HTTP call). Orbit writes that file (ORBIT_ACL_FILE) so the
+# (upstream asks the next backend, so every refused message cost an HTTP call). It also counts what it refuses and tells Orbit every 10 s (auth_opt_orbit_denied_url). Orbit writes that file (ORBIT_ACL_FILE) so the
 # broker answers most ACL questions in its own process instead of asking Orbit over HTTP for
 # each message.
 FROM --platform=$BUILDPLATFORM golang:1.24-bookworm AS goauth
@@ -22,7 +22,8 @@ COPY go-auth-orbit.patch /tmp/
 # -F0: every hunk must match its context exactly. With fuzz, the "final no" hunk once landed in a
 # look-alike loop that exhaust_backend_first does not use, and the build still passed.
 RUN patch -p1 -F0 < /tmp/go-auth-orbit.patch \
-    && awk '/^func \(b \*Backends\) exhaustBackendsInOrder/{f=1} f&&/FinalNo/{ok=1} f&&/^}/{f=0} END{exit !ok}' backends/backends.go
+    && awk '/^func \(b \*Backends\) exhaustBackendsInOrder/{f=1} f&&/FinalNo/{ok=1} f&&/^}/{f=0} END{exit !ok}' backends/backends.go \
+    && grep -q 'orbitDenied.note' go-auth.go
 RUN --mount=type=cache,target=/root/.cache/go-build --mount=type=cache,target=/go/pkg/mod \
     if [ "$TARGETARCH" != "$BUILDARCH" ]; then export CC=$( [ "$TARGETARCH" = arm64 ] && echo aarch64-linux-gnu-gcc || echo x86_64-linux-gnu-gcc ); fi; \
     export CGO_ENABLED=1 GOOS=linux GOARCH=$TARGETARCH CGO_CFLAGS="-I/mosq-include -fPIC"; \

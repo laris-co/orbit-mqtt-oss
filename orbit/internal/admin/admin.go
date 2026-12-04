@@ -279,6 +279,19 @@ func Routes(se *core.ServeEvent, hub *stats.Hub, settings Settings) {
 		return e.JSON(200, map[string]any{"events": ev})
 	})
 
+	g.GET("/blocked", func(e *core.RequestEvent) error {
+		q := e.Request.URL.Query()
+		days, _ := strconv.Atoi(q.Get("days"))
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		if limit <= 0 || limit > 5000 {
+			limit = 200
+		}
+		r, err := Blocked(e.App, hub, q.Get("user"), days, limit)
+		if err != nil {
+			return e.InternalServerError("blocked counts", err)
+		}
+		return e.JSON(200, r)
+	})
 	g.GET("/retained", func(e *core.RequestEvent) error {
 		limit, _ := strconv.Atoi(e.Request.URL.Query().Get("limit"))
 		if limit <= 0 || limit > 5000 {

@@ -96,7 +96,7 @@ session, every POST stands alone, plain JSON answers. `orbit mcp` serves the sam
 
 | scope | tools |
 |---|---|
-| (every token) | `orbit_list`, `orbit_stats`, `orbit_clients`, `orbit_topics`, `orbit_rates`, `orbit_telemetry`, `retained_list`, `user_activity`, `client_history`, `orbit_config`, `orbit_version`, `acl_check` without a password |
+| (every token) | `orbit_list`, `orbit_stats`, `orbit_clients`, `orbit_topics`, `orbit_rates`, `orbit_telemetry`, `retained_list`, `blocked_list`, `user_activity`, `client_history`, `orbit_config`, `orbit_version`, `acl_check` without a password |
 | `users` | `device_add`, `device_remove`, `user_enable`, `wallet_add`, `wallet_remove`, `acl_check` with a password |
 | `acl` | `rule_add`, `rule_remove`, `retained_clear` |
 
@@ -124,6 +124,7 @@ session, every POST stands alone, plain JSON answers. `orbit mcp` serves the sam
 | `retained_clear` | clear retained messages under a topic filter; `idle` narrows to topics silent that long; `dry_run` is true unless set to false, `$` topics and an empty filter are refused (HTTP only) |
 | `user_activity` | per login: client ids, online now, logins ok and refused, connects and drops, last seen, kept in orbit's database; with `username`, that login's client ids (HTTP only) |
 | `client_history` | stored events (login ok, wrong password, locked, connect, disconnect with the reason) by username, client id or kind; kept `ORBIT_CLIENT_EVENTS_DAYS` (14) days (HTTP only) |
+| `blocked_list` | what the broker refused, counted at the broker (cached answers too): publishes dropped, deliveries and subscriptions refused, per login and rule per day, and the topics refused most since orbit started (HTTP only) |
 | `orbit_topics` | topics seen, last payload, size, count, messages in the last minute (HTTP only) |
 | `orbit_rates` | messages per minute per login and the busiest topics; flags logins over `ORBIT_MSG_LIMIT` (HTTP only) |
 | `orbit_config` | orbit's settings from the environment, secrets only as on/off (HTTP only) |
@@ -144,7 +145,7 @@ Open `/orbit` (for example `http://localhost:8084/orbit`). Sign in once at `/_/`
 | Topics | last message on each topic, messages per minute, live; filter and pause. Retained panel: stored messages per topic root, stale or active, and clearing them by filter (preview first) |
 | Rates | messages per minute per login and the busiest topics; logins over `ORBIT_MSG_LIMIT` flagged |
 | Users | every login with online now, client ids, logins ok / refused, connects / drops and last seen (kept in the database); a row opens its client ids and stored events. Add a device (password shown once), enable/disable, remove |
-| ACL | topic rules per login, add/delete; dry run: would this login, client id and topic be allowed |
+| ACL | topic rules per login, add/delete; dry run: would this login, client id and topic be allowed; Blocked: what the broker refused, per rule (publishes dropped, deliveries refused) and the topics refused most |
 | Config | orbit settings (no secrets) and the Mosquitto config files, read-only |
 
 One HTML file, no build step: React 18 and htm from esm.sh, Tailwind v4 browser build from
@@ -322,6 +323,7 @@ Which Orbit is running:
 | `ORBIT_METRICS_PASSWORD` | empty | 16+ chars = the telegraf login (`orbit-metrics`) |
 | `ORBIT_METRICS_DAYS` | 7 | days of CPU/memory history kept in data.db |
 | `ORBIT_TOPIC_SEEN_DAYS` | 90 | days a topic's last-message time is kept after its last message (at most 50,000 topics) |
+| `ORBIT_BLOCKED_DAYS` | 30 | days of refusal counts kept (one row per day, login, rule and kind) |
 | `ORBIT_LOG_DAYS` | 3 | days of PocketBase's request log (auxiliary.db); only failed requests are logged; 0 = none |
 | `ORBIT_CLIENT_EVENTS_DAYS` | 14 | days of login / connect / disconnect events kept |
 | `ORBIT_CLIENT_EVENTS_MAX` | 200000 | and never more event rows than this (about 30 MB) |

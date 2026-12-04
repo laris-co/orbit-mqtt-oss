@@ -22,6 +22,7 @@ import (
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/blocked"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/ratelimit"
 )
 
@@ -47,6 +48,8 @@ type Hub struct {
 	FailsMax int
 	// Storage, when set, returns the storage part of the snapshot (internal/disk).
 	Storage func() any
+	// Blocked counts what the broker refused (internal/blocked); nil = not counted.
+	Blocked *blocked.Counter
 
 	LoginOK, LoginDenied, LoginLocked atomic.Int64
 	ACLAllow, ACLDeny                 atomic.Int64
@@ -266,6 +269,8 @@ type Snapshot struct {
 	Resources *Resources `json:"resources,omitempty"`
 	// Storage is the size of orbit's data and the free space on its disk (internal/disk).
 	Storage any `json:"storage,omitempty"`
+	// Blocked is what the broker refused since orbit started, by kind: publish, deliver, subscribe.
+	Blocked map[string]int64 `json:"blocked,omitempty"`
 }
 
 // traffic is the $SYS subset worth showing; Mosquitto publishes them every sys_interval seconds.
@@ -288,6 +293,9 @@ func (h *Hub) Snapshot() Snapshot {
 	s.RateLimit.LockedNow = h.Fails.Locked()
 	if h.Storage != nil {
 		s.Storage = h.Storage()
+	}
+	if h.Blocked != nil {
+		s.Blocked = h.Blocked.Snapshot("", 1).Total
 	}
 	s.Broker.Watching = h.connected.Load()
 	s.Broker.Traffic = map[string]string{}

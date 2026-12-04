@@ -192,3 +192,110 @@ diff -ruN a/backends/files.go b/backends/files.go
  // GetName returns the backend's name
  func (o *Files) GetName() string {
  	return "Files"
+diff -ruN a/go-auth.go b/go-auth.go
+--- a/go-auth.go	2025-05-27 23:18:29
++++ b/go-auth.go	2026-12-04 15:57:37
+@@ -3,10 +3,14 @@
+ import "C"
+ 
+ import (
++	"bytes"
+ 	"context"
++	"encoding/json"
++	"net/http"
+ 	"os"
+ 	"strconv"
+ 	"strings"
++	"sync"
+ 	"time"
+ 
+ 	bes "github.com/iegomez/mosquitto-go-auth/backends"
+@@ -54,6 +58,9 @@
+ 	for i := 0; i < authOptsNum; i++ {
+ 		authOpts[C.GoString(keys[i])] = C.GoString(values[i])
+ 	}
++	if url := authOpts["orbit_denied_url"]; url != "" {
++		orbitDenied.start(url)
++	}
+ 
+ 	if retryCount, ok := authOpts["retry_count"]; ok {
+ 		retry, err := strconv.ParseInt(retryCount, 10, 64)
+@@ -361,7 +368,78 @@
+ 		return AuthGranted
+ 	}
+ 
++	orbitDenied.note(C.GoString(username), C.GoString(topic), int(acc))
+ 	return AuthRejected
++}
++
++// Orbit: count what the broker refuses. Every refused publish (acc 2), delivery (acc 1) and
++// subscription (acc 4) is counted here, cached answers too, and the totals go to Orbit every 10 s
++// in one HTTP call from a goroutine of its own: the broker's thread only takes a lock and adds
++// one. Off unless auth_opt_orbit_denied_url is set.
++type orbitDeniedKey struct {
++	User  string `json:"u"`
++	Topic string `json:"t"`
++	Acc   int    `json:"a"`
++}
++
++type orbitDeniedCounter struct {
++	sync.Mutex
++	on    bool
++	m     map[orbitDeniedKey]int64
++	other int64 // refusals beyond orbitDeniedMax different (user, topic, access) in one period
++}
++
++const orbitDeniedMax = 5000
++
++var orbitDenied orbitDeniedCounter
++
++func (d *orbitDeniedCounter) note(user, topic string, acc int) {
++	d.Lock()
++	if d.on {
++		k := orbitDeniedKey{user, topic, acc}
++		if _, has := d.m[k]; has || len(d.m) < orbitDeniedMax {
++			d.m[k]++
++		} else {
++			d.other++
++		}
++	}
++	d.Unlock()
++}
++
++func (d *orbitDeniedCounter) start(url string) {
++	d.Lock()
++	d.on, d.m = true, map[orbitDeniedKey]int64{}
++	d.Unlock()
++	client := &http.Client{Timeout: 5 * time.Second}
++	go func() {
++		for range time.Tick(10 * time.Second) {
++			d.Lock()
++			m, other := d.m, d.other
++			d.m, d.other = map[orbitDeniedKey]int64{}, 0
++			d.Unlock()
++			if len(m) == 0 && other == 0 {
++				continue
++			}
++			type row struct {
++				orbitDeniedKey
++				N int64 `json:"n"`
++			}
++			body := struct {
++				Denied []row `json:"denied"`
++				Other  int64 `json:"other"`
++			}{Other: other}
++			for k, n := range m {
++				body.Denied = append(body.Denied, row{k, n})
++			}
++			b, _ := json.Marshal(body)
++			res, err := client.Post(url, "application/json", bytes.NewReader(b))
++			if err != nil {
++				log.Warnf("orbit: refused counts not sent (%d kinds): %s", len(m), err)
++				continue
++			}
++			res.Body.Close()
++		}
++	}()
+ }
+ 
+ func authAclCheck(clientid, username, topic string, acc int) (bool, error) {

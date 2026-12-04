@@ -35,6 +35,7 @@ import (
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/acl"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/aclfile"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/admin"
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/blocked"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/disk"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/mcpserver"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/mosqimport"
@@ -106,6 +107,9 @@ func main() {
 		if err := store.EnsureTopicSeen(e.App); err != nil {
 			return err
 		}
+		if err := store.EnsureBlocked(e.App); err != nil {
+			return err
+		}
 		if err := store.EnsureMCP(e.App); err != nil {
 			return err
 		}
@@ -152,6 +156,10 @@ func main() {
 		se.Router.POST("/goauth/user", mqtt.user)
 		se.Router.POST("/goauth/superuser", mqtt.superuser)
 		se.Router.POST("/goauth/acl", mqtt.acl)
+		// What the broker refused, in totals every 10 s (the plugin's auth_opt_orbit_denied_url).
+		hub.Blocked = blocked.New()
+		se.Router.POST("/goauth/denied", mqtt.denied)
+		keepBlocked(se.App, hub.Blocked)
 		// ORBIT_ACL_FILE: the rules as a file the broker checks in its own process (internal/aclfile).
 		if path := os.Getenv("ORBIT_ACL_FILE"); path != "" {
 			keepACLFile(se.App, path, sys.User)
@@ -708,6 +716,72 @@ func keepClients(app core.App, hub *stats.Hub, space *disk.Watcher) {
 			if n%360 == 0 {
 				if err := store.PruneClientEvents(app, time.Duration(days)*24*time.Hour, maxEvents, maxClientRows); err != nil {
 					app.Logger().Warn("client history: prune failed", "err", err)
+				}
+			}
+		}
+	}()
+}
+
+// denied takes the broker's refusal totals: each (login, topic, access) with its count. Orbit
+// names the deny rule behind it; the rules of a login are read once per call.
+func (m mqttRoutes) denied(e *core.RequestEvent) error {
+	var b struct {
+		Denied []struct {
+			U string `json:"u"`
+			T string `json:"t"`
+			A int    `json:"a"`
+			N int64  `json:"n"`
+		} `json:"denied"`
+		Other int64 `json:"other"`
+	}
+	if err := e.BindBody(&b); err != nil {
+		return e.NoContent(400)
+	}
+	now := time.Now()
+	rules := map[string][]acl.Rule{}
+	for _, d := range b.Denied {
+		if d.N <= 0 || d.U == m.sys.User {
+			continue
+		}
+		user := d.U
+		if web3.IsAddress(user) {
+			user = strings.ToLower(user)
+		}
+		rs, ok := rules[user]
+		if !ok {
+			rs, _ = store.RulesFor(m.app, user)
+			rules[user] = rs
+		}
+		m.hub.Blocked.Add(now, user, d.T, d.A, blocked.Rule(rs, user, d.T), d.N)
+	}
+	m.hub.Blocked.AddOther(now, b.Other)
+	return e.NoContent(204)
+}
+
+// keepBlocked adds the refusal counts to data.db every 30 s and drops days older than
+// ORBIT_BLOCKED_DAYS (default 30).
+func keepBlocked(app core.App, c *blocked.Counter) {
+	days, _ := strconv.Atoi(os.Getenv("ORBIT_BLOCKED_DAYS"))
+	if days <= 0 {
+		days = 30
+	}
+	save := func() {
+		if err := store.AddBlocked(app, c.Take()); err != nil {
+			app.Logger().Warn("blocked counts: save failed", "err", err)
+		}
+	}
+	app.OnTerminate().BindFunc(func(e *core.TerminateEvent) error {
+		save()
+		return e.Next()
+	})
+	go func() {
+		tick := time.NewTicker(30 * time.Second)
+		for n := 0; ; n++ {
+			<-tick.C
+			save()
+			if n%120 == 0 {
+				if err := store.PruneBlocked(app, time.Duration(days)*24*time.Hour); err != nil {
+					app.Logger().Warn("blocked counts: prune failed", "err", err)
 				}
 			}
 		}

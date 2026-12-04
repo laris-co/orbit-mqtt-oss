@@ -5,6 +5,7 @@ import (
 
 	"github.com/pocketbase/pocketbase/core"
 
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/blocked"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/stats"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/store"
 )
@@ -105,5 +106,73 @@ func UserClients(app core.App, hub *stats.Hub, user string, limit int) ([]UserCl
 		c := live[r.ClientID+"\x00"+r.Username]
 		out = append(out, UserClient{ClientRow: r, State: c.State, MQTT: c.MQTT})
 	}
+	return out, nil
+}
+
+// BlockedReport is what blocked_list and GET /api/orbit/blocked return.
+type BlockedReport struct {
+	Counting bool `json:"counting"` // false until the broker has sent a count (older broker image: never)
+	Days     int  `json:"days"`
+	// Rows: per day (UTC), login, rule and kind (publish, deliver, subscribe), from the database.
+	Rows []blocked.Row `json:"rows"`
+	// By rule over those days, biggest first.
+	Rules []BlockedRule `json:"rules"`
+	blocked.Live
+}
+
+// BlockedRule sums Rows over the days.
+type BlockedRule struct {
+	Username string `json:"username"`
+	Rule     string `json:"rule"`
+	Publish  int64  `json:"publish"`
+	Deliver  int64  `json:"deliver"`
+	Other    int64  `json:"other"`
+}
+
+// Blocked builds the report: stored rows of the last days, plus the topics refused most since start.
+func Blocked(app core.App, hub *stats.Hub, username string, days, limit int) (BlockedReport, error) {
+	if days <= 0 {
+		days = 1
+	}
+	out := BlockedReport{Days: days, Rows: []blocked.Row{}, Rules: []BlockedRule{}}
+	if hub == nil || hub.Blocked == nil {
+		return out, nil
+	}
+	// what the broker sent in the last seconds is not in the database yet
+	if err := store.AddBlocked(app, hub.Blocked.Take()); err != nil {
+		return out, err
+	}
+	rows, err := store.Blocked(app, username, days)
+	if err != nil {
+		return out, err
+	}
+	out.Rows = rows
+	by := map[[2]string]*BlockedRule{}
+	for _, r := range rows {
+		k := [2]string{r.Username, r.Rule}
+		if by[k] == nil {
+			by[k] = &BlockedRule{Username: r.Username, Rule: r.Rule}
+		}
+		switch r.Kind {
+		case "publish":
+			by[k].Publish += r.N
+		case "deliver":
+			by[k].Deliver += r.N
+		default:
+			by[k].Other += r.N
+		}
+	}
+	for _, v := range by {
+		out.Rules = append(out.Rules, *v)
+	}
+	sort.Slice(out.Rules, func(i, j int) bool {
+		a, b := out.Rules[i], out.Rules[j]
+		if a.Publish+a.Deliver+a.Other != b.Publish+b.Deliver+b.Other {
+			return a.Publish+a.Deliver+a.Other > b.Publish+b.Deliver+b.Other
+		}
+		return a.Username+a.Rule < b.Username+b.Rule
+	})
+	out.Live = hub.Blocked.Snapshot(username, limit)
+	out.Counting = len(out.Live.Total) > 0 || len(rows) > 0
 	return out, nil
 }
