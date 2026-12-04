@@ -445,16 +445,16 @@ function Entry({ e, onDelRule, reload, setMsg, startOpen }) {
   const login = e.kind === "device" || e.kind === "wallet"; // "everyone" and "no login" have only rules
   const addRule = async (ev) => { ev.preventDefault(); try { await api("/rules", { method: "POST", body: { who: e.name, pattern, access } }); await reload(); } catch (x) { setMsg(x); } };
   return html`<section class=${"rounded-lg border bg-panel " + (e.disabled ? "border-bad" : "border-line")}>
-    <header class=${"flex flex-wrap items-center gap-2 px-5 py-3 " + (open ? "border-b border-line" : "")}>
-      <h3 class="min-w-0 truncate font-mono text-base text-ink"><button type="button" aria-expanded=${open} onClick=${() => setOpen(!open)} class="inline-flex items-center gap-2 text-left hover:text-accent">
-        <svg aria-hidden="true" viewBox="0 0 16 16" class=${"size-3.5 shrink-0 text-ink-3 transition-transform duration-150 " + (open ? "rotate-90" : "")}><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" /></svg>${e.name}</button></h3>
-      <${Tag}>${e.kind}</${Tag}>
-      ${e.superuser && html`<${Tag} tone="accent">superuser</${Tag}>`}
-      ${e.kind === "no login" && html`<span class="min-w-0 text-sm text-ink-3">rules for a name with no device or wallet: they match nobody until one is added</span>`}
-      ${login && (e.disabled ? html`<${Tag} tone="bad">disabled</${Tag}>` : html`<${Tag} tone="ok">enabled</${Tag}>`)}
-      ${e.note && html`<span class="min-w-0 truncate text-sm text-ink-3">${e.note}</span>`}
-      ${e.superuser && html`<span class="min-w-0 text-sm text-ink-3">passes every rule, deny included</span>`}
-      <span class="ml-auto whitespace-nowrap text-sm text-ink-3"><span class="font-mono tabular-nums text-ink-2">${e.rules.length}</span> ${e.rules.length === 1 ? "rule" : "rules"}${denies ? html` · <span class="font-mono tabular-nums text-bad">${denies}</span> deny` : ""}</span>
+    <header class=${"flex flex-wrap items-center gap-x-3 gap-y-1 px-5 py-3 md:grid md:grid-cols-[13rem_5.5rem_5.5rem_minmax(0,1fr)_auto] " + (open ? "border-b border-line" : "")}>
+      <h3 class="min-w-0 font-mono text-base text-ink"><button type="button" aria-expanded=${open} onClick=${() => setOpen(!open)} title=${e.name} class="flex max-w-full items-center gap-2 text-left hover:text-accent">
+        <svg aria-hidden="true" viewBox="0 0 16 16" class=${"size-3.5 shrink-0 text-ink-3 transition-transform duration-150 " + (open ? "rotate-90" : "")}><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" /></svg><span class="truncate">${e.name}</span></button></h3>
+      <span class="flex"><${Tag}>${e.kind}</${Tag}></span>
+      <span class="flex">${login ? (e.disabled ? html`<${Tag} tone="bad">disabled</${Tag}>` : html`<${Tag} tone="ok">enabled</${Tag}>`) : html`<span class="hidden text-ink-3 md:inline">—</span>`}</span>
+      <span class="flex min-w-0 items-center gap-2 text-sm text-ink-3">
+        ${e.superuser && html`<${Tag} tone="accent">superuser</${Tag}>`}
+        <span class="min-w-0 truncate">${e.kind === "no login" ? "rules for a name with no device or wallet: they match nobody until one is added" : e.superuser ? "passes every rule, deny included" + (e.note ? " · " + e.note : "") : e.note || html`<span class="hidden md:inline">—</span>`}</span>
+      </span>
+      <span class="ml-auto whitespace-nowrap text-right text-sm text-ink-3"><span class="font-mono tabular-nums text-ink-2">${e.rules.length}</span> ${e.rules.length === 1 ? "rule" : "rules"}${denies ? html` · <span class="font-mono tabular-nums text-bad">${denies}</span> deny` : ""}</span>
     </header>
     ${open && html`<div class="px-5 py-3">
       <table class="w-full text-sm"><tbody>
