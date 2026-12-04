@@ -22,6 +22,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
@@ -32,6 +33,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/acl"
+	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/aclfile"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/admin"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/mcpserver"
 	"github.com/laris-co/orbit-mqtt-oss/orbit/internal/mosqimport"
@@ -120,6 +122,10 @@ func main() {
 		se.Router.POST("/goauth/user", mqtt.user)
 		se.Router.POST("/goauth/superuser", mqtt.superuser)
 		se.Router.POST("/goauth/acl", mqtt.acl)
+		// ORBIT_ACL_FILE: the rules as a file the broker checks in its own process (internal/aclfile).
+		if path := os.Getenv("ORBIT_ACL_FILE"); path != "" {
+			keepACLFile(se.App, path, sys.User)
+		}
 		// MCP for agents. /mcp answers only to a token: ORBIT_MCP_TOKEN (every scope),
 		// ORBIT_MCP_TOKEN_READONLY (read only), a token made in the web UI, or an OAuth grant
 		// (ORBIT_PUBLIC_URL set). With none of them every call gets 401.
@@ -630,6 +636,44 @@ func keepMetrics(app core.App, hub *stats.Hub) {
 					app.Logger().Warn("metrics: prune failed", "err", err)
 				}
 			}
+		}
+	}()
+}
+
+// keepACLFile writes the ACL file now, after every change made in this process, and every two
+// seconds (a change made by `orbit device add` in another process has no hook here).
+func keepACLFile(app core.App, path, sysUser string) {
+	var mu sync.Mutex
+	write := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		text, skipped, err := aclfile.FromApp(app, sysUser)
+		if err != nil {
+			app.Logger().Warn("acl file: reading the rules", "error", err)
+			return
+		}
+		changed, err := aclfile.Write(path, text)
+		if err != nil {
+			app.Logger().Warn("acl file: writing", "path", path, "error", err)
+			return
+		}
+		if changed {
+			app.Logger().Info("acl file written", "path", path, "bytes", len(text), "answered_by_orbit_only", strings.Join(skipped, ","))
+		}
+	}
+	write()
+	after := func(e *core.RecordEvent) error {
+		write()
+		return e.Next()
+	}
+	for _, c := range []string{store.Devices, store.Wallets, store.Rules} {
+		app.OnRecordAfterCreateSuccess(c).BindFunc(after)
+		app.OnRecordAfterUpdateSuccess(c).BindFunc(after)
+		app.OnRecordAfterDeleteSuccess(c).BindFunc(after)
+	}
+	go func() {
+		for range time.Tick(2 * time.Second) {
+			write()
 		}
 	}()
 }

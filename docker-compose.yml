@@ -34,6 +34,7 @@ services:
       - "${ORBIT_WS_PORT:-8085}:8083"     # MQTT over WebSocket
     volumes:
       - broker-data:/mosquitto/data
+      - acl:/mosquitto/acl:ro     # the ACL file orbit writes; the broker checks it in its own process
 
   orbit:
     image: ghcr.io/laris-co/orbit-mqtt-oss/orbit:${ORBIT_TAG:-latest}   # prebuilt; `docker compose build` makes it from ./orbit
@@ -54,11 +55,13 @@ services:
       ORBIT_MCP_LOG_DAYS: ${ORBIT_MCP_LOG_DAYS:-30} # MCP call history kept
       ORBIT_LOGIN_FAILS: ${ORBIT_LOGIN_FAILS:-10}   # wrong logins per username per minute, then refused
       ORBIT_BROKER: tcp://broker:1883               # orbit reads $SYS here for orbit_stats traffic
+      ORBIT_ACL_FILE: ${ORBIT_ACL_FILE-/acl/acl}    # rules as a file for the broker; unset = every ACL question comes to orbit over HTTP
       ORBIT_METRICS_PASSWORD: ${ORBIT_METRICS_PASSWORD:-}  # 16+ chars = the telegraf login; empty = none
       ORBIT_METRICS_DAYS: ${ORBIT_METRICS_DAYS:-7}           # CPU/memory history kept in data.db
       ORBIT_MSG_LIMIT: ${ORBIT_MSG_LIMIT:-0}                 # flag logins above N messages a minute; 0 = off
     volumes:
       - orbit-data:/pb_data   # the whole state: devices, wallets, rules, admins, passkeys
+      - acl:/acl
     # no ports: kong for people, broker for /goauth
 
   # Optional: CPU and memory of these containers and the host, fed to orbit over MQTT for the web
@@ -84,3 +87,4 @@ services:
 volumes:
   broker-data:
   orbit-data:
+  acl:

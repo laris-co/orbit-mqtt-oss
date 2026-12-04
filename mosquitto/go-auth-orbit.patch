@@ -1,0 +1,130 @@
+--- a/backends/files/files.go	2026-12-04 14:25:10
++++ b/backends/files/files.go	2026-12-04 14:25:10
+@@ -8,6 +8,7 @@
+ 	"strings"
+ 	"sync"
+ 	"syscall"
++	"time"
+ 
+ 	. "github.com/iegomez/mosquitto-go-auth/backends/constants"
+ 	"github.com/iegomez/mosquitto-go-auth/backends/topics"
+@@ -102,23 +103,60 @@
+ func (o *Checker) watchSignals() {
+ 	signal.Notify(o.signals, syscall.SIGHUP)
+ 
++	// Orbit: reload when the acl file changes too, so whoever writes it need not signal the broker.
++	tick := time.NewTicker(time.Second)
++	last := fileStamp(o.aclPath)
++
+ 	for {
+ 		select {
+ 		case sig := <-o.signals:
+ 			if sig == syscall.SIGHUP {
+ 				log.Debugln("[StaticFiles] got SIGHUP, reloading static files")
+ 				o.loadStaticFiles()
++				last = fileStamp(o.aclPath)
+ 			}
++		case <-tick.C:
++			if now := fileStamp(o.aclPath); now != last {
++				last = now
++				if err := o.loadStaticFiles(); err != nil {
++					log.Errorf("[StaticFiles] acl file changed, reload failed (keeping the rules in memory): %s", err)
++				} else {
++					log.Infof("[StaticFiles] acl file changed, reloaded")
++				}
++			}
+ 		}
+ 	}
+ }
+ 
++// fileStamp changes when the file at path is replaced or rewritten.
++func fileStamp(path string) string {
++	if path == "" {
++		return ""
++	}
++	st, err := os.Stat(path)
++	if err != nil {
++		return "missing"
++	}
++	return fmt.Sprintf("%d-%d", st.ModTime().UnixNano(), st.Size())
++}
++
+ func (o *Checker) loadStaticFiles() error {
+-	o.Lock()
+-	defer o.Unlock()
++	// Orbit: read into a fresh checker and swap. Upstream reads into the live maps, so a reload
++	// only ever adds: a rule or user removed from the file stayed allowed until a restart.
++	// A file that fails to parse now leaves the rules in memory as they were.
++	n := &Checker{
++		pwPath:          o.pwPath,
++		aclPath:         o.aclPath,
++		checkACLs:       o.checkACLs,
++		checkUsers:      o.checkUsers,
++		users:           make(map[string]*staticFileUser),
++		aclRecords:      make([]aclRecord, 0),
++		staticFilesOnly: o.staticFilesOnly,
++		hasher:          o.hasher,
++	}
+ 
+-	if o.checkUsers {
+-		count, err := o.readPasswords()
++	if n.checkUsers {
++		count, err := n.readPasswords()
+ 		if err != nil {
+ 			return errors.Errorf("read passwords: %s", err)
+ 		}
+@@ -126,8 +164,8 @@
+ 		log.Debugf("got %d users from passwords file", count)
+ 	}
+ 
+-	if o.checkACLs {
+-		count, err := o.readAcls()
++	if n.checkACLs {
++		count, err := n.readAcls()
+ 		if err != nil {
+ 			return errors.Errorf("read acls: %s", err)
+ 		}
+@@ -135,6 +173,10 @@
+ 		log.Debugf("got %d lines from acl file", count)
+ 	}
+ 
++	o.Lock()
++	o.users, o.aclRecords = n.users, n.aclRecords
++	o.Unlock()
++
+ 	return nil
+ }
+ 
+@@ -374,8 +416,13 @@
+ 		return o.staticFilesOnly, nil
+ 	}
+ 
+-	fileUser, ok := o.users[username]
++	// Orbit: one snapshot for the whole check; a reload swaps both under the lock.
++	o.Lock()
++	users, general := o.users, o.aclRecords
++	o.Unlock()
+ 
++	fileUser, ok := users[username]
++
+ 	// Check if the topic was explicitly denied and refuse to authorize if so.
+ 	if ok {
+ 		for _, aclRecord := range fileUser.aclRecords {
+@@ -389,7 +436,7 @@
+ 		}
+ 	}
+ 
+-	for _, aclRecord := range o.aclRecords {
++	for _, aclRecord := range general {
+ 		aclTopic := strings.Replace(aclRecord.topic, "%c", clientid, -1)
+ 		aclTopic = strings.Replace(aclTopic, "%u", username, -1)
+ 
+@@ -414,7 +461,7 @@
+ 			}
+ 		}
+ 	}
+-	for _, aclRecord := range o.aclRecords {
++	for _, aclRecord := range general {
+ 		// Replace all occurrences of %c for clientid and %u for username
+ 		aclTopic := strings.Replace(aclRecord.topic, "%c", clientid, -1)
+ 		aclTopic = strings.Replace(aclTopic, "%u", username, -1)
