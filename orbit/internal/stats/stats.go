@@ -80,6 +80,8 @@ type Hub struct {
 	host    usageHist
 	minutes []Minute // finished minutes waiting for the store
 	msgs    atomic.Int64
+
+	brokerPrev *brokerTotals // the totals at the last TakeBrokerMinute
 }
 
 // Topic is the last message seen on one topic.
@@ -279,6 +281,9 @@ type Snapshot struct {
 	Blocked map[string]int64 `json:"blocked,omitempty"`
 	// Topics counts what orbit has seen on # (the dashboard's topic tiles).
 	Topics TopicCounts `json:"topics"`
+	// Dropped counts messages thrown away: refused by the ACL since orbit started, plus Mosquitto's
+	// own queue drops since the broker started.
+	Dropped int64 `json:"dropped"`
 }
 
 // ActiveFor is how recent a live message must be for a topic to count as active.
@@ -318,7 +323,7 @@ var traffic = []string{
 	"load/messages/received/1min", "load/messages/sent/1min",
 	"load/bytes/received/1min", "load/bytes/sent/1min", "load/connections/1min",
 	"store/messages/count", "store/messages/bytes", "heap/current",
-	"retained messages/count", "clients/disconnected",
+	"retained messages/count", "clients/disconnected", "publish/messages/dropped",
 }
 
 // Snapshot reads every number at once.
@@ -351,6 +356,7 @@ func (h *Hub) Snapshot() Snapshot {
 		s.Resources = &r
 	}
 	s.Topics = h.topicCountsLocked(time.Now())
+	s.Dropped = int64(sysNum(h.sys, "publish/messages/dropped")) + s.Blocked["publish"]
 	h.mu.Unlock()
 	return s
 }

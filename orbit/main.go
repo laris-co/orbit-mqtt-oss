@@ -98,6 +98,9 @@ func main() {
 		if err := store.Ensure(e.App); err != nil {
 			return err
 		}
+		if err := store.EnsureBrokerHistory(e.App); err != nil {
+			return err
+		}
 		if err := store.EnsureMetrics(e.App); err != nil {
 			return err
 		}
@@ -838,8 +841,8 @@ func keepTopicSeen(app core.App, hub *stats.Hub) {
 	}()
 }
 
-// keepMetrics stores each finished minute of CPU and memory in data.db and drops minutes older
-// than ORBIT_METRICS_DAYS (default 7).
+// keepMetrics stores each finished minute of CPU and memory, and of the broker's own numbers, in
+// data.db and drops minutes older than ORBIT_METRICS_DAYS (default 7).
 func keepMetrics(app core.App, hub *stats.Hub) {
 	days, _ := strconv.Atoi(os.Getenv("ORBIT_METRICS_DAYS"))
 	if days <= 0 {
@@ -857,9 +860,19 @@ func keepMetrics(app core.App, hub *stats.Hub) {
 			if err := store.SaveMetrics(app, rows); err != nil {
 				app.Logger().Warn("metrics: save failed", "err", err)
 			}
+			if b, ok := hub.TakeBrokerMinute(time.Now()); ok {
+				r := store.BrokerRow{T: b.T, Conn: b.Conn, Subs: b.Subs, Ret: b.Ret, Topics: b.Topics, Active: b.Active,
+					In: b.In, Out: b.Out, BytesIn: b.BytesIn, Dropped: b.Dropped}
+				if err := store.SaveBrokerMinute(app, r); err != nil {
+					app.Logger().Warn("broker history: save failed", "err", err)
+				}
+			}
 			if n%60 == 0 {
 				if err := store.PruneMetrics(app, time.Duration(days)*24*time.Hour); err != nil {
 					app.Logger().Warn("metrics: prune failed", "err", err)
+				}
+				if err := store.PruneBrokerHistory(app, time.Duration(days)*24*time.Hour); err != nil {
+					app.Logger().Warn("broker history: prune failed", "err", err)
 				}
 			}
 		}

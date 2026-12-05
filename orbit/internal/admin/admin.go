@@ -16,6 +16,8 @@
 //	POST   /api/orbit/retained/clear       {filter, state, dry_run, max}: empty retained message on each
 //	GET    /api/orbit/telemetry             calls, errors and times per HTTP route and slow function
 //	GET    /api/orbit/clients?q=&state=&limit=   client ids seen: online or offline, user, last login, last topic
+//	GET    /api/orbit/broker-history?range=  the broker's numbers per minute, 1h 24h 7d 30d (data.db)
+//	POST   /api/orbit/clients/kick          {clientid}: end that client's connection
 //	GET    /api/orbit/resources?range=      CPU and memory per container and host; history 1h (memory), 24h, 7d, 30d (data.db)
 //	GET    /api/orbit/rates                 messages per minute per topic and per login (ORBIT_MSG_LIMIT flags)
 //	GET    /api/orbit/config                orbit settings and the broker's config files
@@ -225,6 +227,37 @@ func Routes(se *core.ServeEvent, hub *stats.Hub, settings Settings) {
 		}
 		return e.JSON(200, map[string]any{"clients": c, "total": total, "online": hub.Online(),
 			"broker_connected": hub.Snapshot().Broker.Traffic["clients/connected"]})
+	})
+
+	// broker numbers per minute from data.db: ?range=1h (1 min), 24h (5 min), 7d (30 min), 30d (2 h averages)
+	g.GET("/broker-history", func(e *core.RequestEvent) error {
+		span := map[string]time.Duration{"1h": time.Hour, "24h": 24 * time.Hour, "7d": 7 * 24 * time.Hour, "30d": 30 * 24 * time.Hour}
+		step := map[string]int64{"1h": 60, "24h": 300, "7d": 1800, "30d": 7200}
+		r := e.Request.URL.Query().Get("range")
+		if _, ok := span[r]; !ok {
+			r = "1h"
+		}
+		rows, err := store.BrokerSince(app, time.Now().Add(-span[r]), step[r])
+		if err != nil {
+			return e.BadRequestError(err.Error(), nil)
+		}
+		return e.JSON(200, map[string]any{"range": r, "step": step[r], "points": rows})
+	})
+
+	// end one client's connection (orbit connects once with its client id); a device that
+	// reconnects by itself comes back
+	g.POST("/clients/kick", func(e *core.RequestEvent) error {
+		var b struct {
+			ClientID string `json:"clientid"`
+		}
+		if err := e.BindBody(&b); err != nil {
+			return e.BadRequestError("clientid is required", nil)
+		}
+		online, err := hub.Kick(b.ClientID)
+		if err != nil {
+			return e.BadRequestError(err.Error(), nil)
+		}
+		return e.JSON(200, map[string]any{"ok": true, "was_online": online})
 	})
 
 	// ?range=1h (default: 10 s readings, from memory), 24h (5 min averages) or 7d (30 min), from data.db

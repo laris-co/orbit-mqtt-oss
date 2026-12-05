@@ -27,8 +27,12 @@ func TestSeeLogKeepsWhoIsOnline(t *testing.T) {
 		t.Fatalf("after two connects: online %d, %q, %q", h.Online(), state("node 7", "sensor"), state("anon", ""))
 	}
 	c, _ := h.Clients("node 7", "online", 0)
-	if len(c) != 1 || c[0].Addr != "172.19.0.1:40112" || c[0].MQTT != "3.1.1" || c[0].Keepalive != 60 || c[0].Since.IsZero() {
+	if len(c) != 1 || c[0].Addr != "172.19.0.1:40112" || c[0].MQTT != "3.1.1" || c[0].Keepalive != 60 || c[0].Session != "clean" || c[0].Since.IsZero() {
 		t.Fatalf("connect details: %+v", c)
+	}
+
+	if a, _ := h.Clients("anon", "online", 0); len(a) != 1 || a[0].Session != "kept" || a[0].MQTT != "5" {
+		t.Fatalf("c0 = kept session: %+v", a)
 	}
 
 	for line, want := range map[string]string{

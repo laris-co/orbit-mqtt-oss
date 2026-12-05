@@ -96,8 +96,8 @@ session, every POST stands alone, plain JSON answers. `orbit mcp` serves the sam
 
 | scope | tools |
 |---|---|
-| (every token) | `orbit_list`, `orbit_stats`, `orbit_clients`, `orbit_topics`, `orbit_rates`, `orbit_telemetry`, `retained_list`, `blocked_list`, `user_activity`, `client_history`, `orbit_config`, `orbit_version`, `acl_check` without a password |
-| `users` | `device_add`, `device_remove`, `user_enable`, `wallet_add`, `wallet_remove`, `acl_check` with a password |
+| (every token) | `orbit_list`, `orbit_stats`, `orbit_clients`, `orbit_topics`, `orbit_rates`, `orbit_history`, `orbit_telemetry`, `retained_list`, `blocked_list`, `user_activity`, `client_history`, `orbit_config`, `orbit_version`, `acl_check` without a password |
+| `users` | `device_add`, `device_remove`, `user_enable`, `client_kick`, `wallet_add`, `wallet_remove`, `acl_check` with a password |
 | `acl` | `rule_add`, `rule_remove`, `retained_clear` |
 
 - Tokens and OAuth grants sit in one list in the MCP tab: kind, scopes, calls, last use. Off or removed
@@ -127,6 +127,8 @@ session, every POST stands alone, plain JSON answers. `orbit mcp` serves the sam
 | `blocked_list` | what the broker refused, counted at the broker (cached answers too): publishes dropped, deliveries and subscriptions refused, per login and rule per day, and the topics refused most since orbit started (HTTP only) |
 | `orbit_topics` | topics seen, last payload, size, count, messages in the last minute (HTTP only) |
 | `orbit_rates` | messages per minute per login and the busiest topics; flags logins over `ORBIT_MSG_LIMIT` (HTTP only) |
+| `orbit_history` | the broker's numbers stored each minute: connections, subscriptions, retained, topics seen and active, messages in and out per second, dropped per minute; `range` 1h, 24h, 7d, 30d; kept `ORBIT_METRICS_DAYS` (7) days |
+| `client_kick` | end one client's connection: orbit connects once with its client id and a clean session (which also clears a kept session); a device that reconnects comes back, `user_enable` keeps it out (HTTP only) |
 | `orbit_config` | orbit's settings from the environment, secrets only as on/off (HTTP only) |
 | `orbit_version` | CalVer version, git commit, build time, Go and PocketBase versions, uptime |
 
@@ -321,7 +323,7 @@ Which Orbit is running:
 | `ORBIT_WATCH_TOPICS` | on | `0` = the web UI's Topics tab does not subscribe to `#` |
 | `ORBIT_BROKER_CONF` | `/etc/orbit/broker` | broker config files shown read-only in the web UI |
 | `ORBIT_METRICS_PASSWORD` | empty | 16+ chars = the telegraf login (`orbit-metrics`) |
-| `ORBIT_METRICS_DAYS` | 7 | days of CPU/memory history kept in data.db |
+| `ORBIT_METRICS_DAYS` | 7 | days of CPU/memory and broker history (Overview → History) kept in data.db |
 | `ORBIT_TOPIC_SEEN_DAYS` | 90 | days a topic's last-message time is kept after its last message (at most 50,000 topics) |
 | `ORBIT_BLOCKED_DAYS` | 30 | days of refusal counts kept (one row per day, login, rule and kind) |
 | `ORBIT_LOG_DAYS` | 3 | days of PocketBase's request log (auxiliary.db); only failed requests are logged; 0 = none |

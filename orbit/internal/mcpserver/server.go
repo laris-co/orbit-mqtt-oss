@@ -234,6 +234,15 @@ func New(app core.App, hub *stats.Hub, sc Scopes) *mcp.Server {
 
 	if sc.Users {
 		addUserTools(s, app)
+		mcp.AddTool(s, &mcp.Tool{Name: "client_kick",
+			Description: "End one MQTT client's connection (orbit connects once with the same client id and a clean session, which also clears a kept session). A device that reconnects by itself comes back: user_enable false keeps it out."},
+			func(ctx context.Context, _ *mcp.CallToolRequest, in kickIn) (*mcp.CallToolResult, kickOut, error) {
+				if hub == nil {
+					return nil, kickOut{}, fmt.Errorf("kick needs the running server: use MCP over HTTP (/mcp)")
+				}
+				online, err := hub.Kick(in.ClientID)
+				return nil, kickOut{OK: err == nil, WasOnline: online}, err
+			})
 	}
 	if sc.ACL {
 		addRuleTools(s, app)
@@ -285,6 +294,19 @@ func New(app core.App, hub *stats.Hub, sc Scopes) *mcp.Server {
 				c = []stats.Client{}
 			}
 			return nil, clientsOut{c, total, hub.Online()}, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "orbit_history",
+		Description: "The broker's numbers over time, stored in orbit each minute: connections, subscriptions, retained, topics seen and active, messages in and out per second, bytes in per second, messages dropped per minute (refused by a rule or a full queue). range: 1h (1 min points), 24h (5 min), 7d (30 min), 30d (2 h averages)."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in brokerHistIn) (*mcp.CallToolResult, brokerHistOut, error) {
+			span := map[string]time.Duration{"1h": time.Hour, "24h": 24 * time.Hour, "7d": 7 * 24 * time.Hour, "30d": 30 * 24 * time.Hour}
+			step := map[string]int64{"1h": 60, "24h": 300, "7d": 1800, "30d": 7200}
+			r := in.Range
+			if _, ok := span[r]; !ok {
+				r = "1h"
+			}
+			rows, err := store.BrokerSince(app, time.Now().Add(-span[r]), step[r])
+			return nil, brokerHistOut{Range: r, Step: step[r], Points: rows}, err
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "orbit_rates",
@@ -521,4 +543,20 @@ func HTTPHandler(app core.App, hub *stats.Hub, auth Auth) http.Handler {
 // RunStdio serves the tools on stdin/stdout until the client goes away.
 func RunStdio(ctx context.Context, app core.App) error {
 	return New(app, nil, Full).Run(ctx, &mcp.StdioTransport{})
+}
+
+type brokerHistIn struct {
+	Range string `json:"range,omitempty" jsonschema:"1h (default), 24h, 7d or 30d"`
+}
+type brokerHistOut struct {
+	Range  string            `json:"range"`
+	Step   int64             `json:"step_seconds"`
+	Points []store.BrokerRow `json:"points"`
+}
+type kickIn struct {
+	ClientID string `json:"clientid" jsonschema:"the client id to disconnect"`
+}
+type kickOut struct {
+	OK        bool `json:"ok"`
+	WasOnline bool `json:"was_online"`
 }

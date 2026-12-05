@@ -23,6 +23,7 @@ type Client struct {
 	Addr      string    `json:"addr,omitempty"`      // where the last connection came from
 	MQTT      string    `json:"mqtt,omitempty"`      // 3.1, 3.1.1 or 5
 	Keepalive int       `json:"keepalive,omitempty"` // seconds
+	Session   string    `json:"session,omitempty"`   // clean (a new session each connect) or kept (the broker keeps it)
 	Ended     string    `json:"ended,omitempty"`     // how the last connection ended, in the broker's words
 	Login     string    `json:"login"`               // ok, wrong, locked: the last answer
 	Logins    int64     `json:"logins"`
@@ -113,7 +114,7 @@ func (h *Hub) client(clientID, user string) *Client {
 
 var (
 	logStamp   = regexp.MustCompile(`^\d+: `)
-	logConnect = regexp.MustCompile(`^New client connected from (\S+) as (.+) \(p(\d+), c\d, k(\d+)(?:, u'(.*)')?\)\.$`)
+	logConnect = regexp.MustCompile(`^New client connected from (\S+) as (.+) \(p(\d+), c(\d), k(\d+)(?:, u'(.*)')?\)\.$`)
 	// every way Mosquitto 2.0 says a connection is over; the client id may hold spaces
 	logGone = []*regexp.Regexp{
 		regexp.MustCompile(`^Client (.+) (disconnected\.|disconnected, .+|disconnected due to .+|closed its connection\.|has exceeded timeout, disconnecting\.|already connected, closing old connection\.)$`),
@@ -130,20 +131,24 @@ func (h *Hub) SeeLog(line string) {
 	if m := logConnect.FindStringSubmatch(line); m != nil {
 		h.mu.Lock()
 		defer h.mu.Unlock()
+		if h.id.User != "" && m[6] == h.id.User { // orbit's own login (reading $SYS, or a kick): not a client
+			return
+		}
 		if old, ok := h.online[m[2]]; ok { // the same client id again: the broker closed the old one
 			h.end(old, "replaced by a new connection")
 		}
-		c := h.client(m[2], m[5])
+		c := h.client(m[2], m[6])
 		if c == nil {
 			return
 		}
 		c.State, c.Since, c.Addr, c.MQTT, c.Ended = "online", c.Last, m[1], mqttVersion[m[3]], ""
-		c.Keepalive, _ = strconv.Atoi(m[4])
+		c.Session = map[string]string{"1": "clean", "0": "kept"}[m[4]]
+		c.Keepalive, _ = strconv.Atoi(m[5])
 		h.online[m[2]] = c
-		d := h.delta(m[2], m[5])
+		d := h.delta(m[2], m[6])
 		d.Connects++
 		d.Addr = m[1]
-		h.event(m[2], m[5], "connect", m[1]+" MQTT "+c.MQTT)
+		h.event(m[2], m[6], "connect", m[1]+" MQTT "+c.MQTT)
 		return
 	}
 	for _, re := range logGone {
