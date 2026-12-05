@@ -83,15 +83,62 @@ import { createRoot } from "https://esm.sh/react-dom@18.3.1/client";
 import htm from "https://esm.sh/htm@3.1.1";
 const html = htm.bind(React.createElement);
 
-// ── auth: reuse the PocketBase admin's superuser sign-in (same origin) ──────────────────────
-function token() {
-  for (let i = 0; i < localStorage.length; i++) {
-    const k = localStorage.key(i);
-    if (k && k.startsWith("__pb_superusers__")) {
-      try { const v = JSON.parse(localStorage.getItem(k)); if (v && v.token) return v.token; } catch {}
-    }
+// ── auth: the PocketBase admin's superuser sign-in (same origin, same localStorage entry) ─────
+// /_/ keeps its session in "__pb_superusers__/_" as {token, record}. Orbit reads it, and its own
+// passkey sign-in writes the same entry, so signing in on either page signs in both.
+const PB_KEY = "__pb_superusers__/_";
+function session() {
+  const keys = [PB_KEY];
+  for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k && k.startsWith("__pb_superusers__") && k !== PB_KEY) keys.push(k); }
+  for (const k of keys) {
+    try { const v = JSON.parse(localStorage.getItem(k) || "null"); if (v && v.token) return v; } catch {}
   }
-  return "";
+  return null;
+}
+// A token past its expiry (the JWT "exp", seconds) counts as signed out, so the page shows the
+// sign-in card instead of an error in every panel.
+function expired(t) {
+  try { const p = JSON.parse(atob(t.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))); return !p.exp || p.exp * 1000 < Date.now() + 5000; } catch { return true; }
+}
+function token() { const s = session(); return s && !expired(s.token) ? s.token : ""; }
+const signedOut = () => dispatchEvent(new Event("orbit-signed-out"));
+
+// Passkey sign-in, the same calls as the passkey button on /_/ (plugins/passkey admin.js).
+const b64dec = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/, "")), (c) => c.charCodeAt(0));
+const b64enc = (b) => (b ? btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") : null);
+async function pkPost(path, body) {
+  const r = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(j.message || "HTTP " + r.status), { status: r.status });
+  return j;
+}
+async function passkeySignIn(email) {
+  let begun, cred;
+  try {
+    begun = await pkPost("/api/passkey/login/begin");
+    const pk = begun.options.publicKey;
+    cred = await navigator.credentials.get({ publicKey: { ...pk, challenge: b64dec(pk.challenge), allowCredentials: pk.allowCredentials?.map((c) => ({ ...c, id: b64dec(c.id) })) } });
+  } catch (x) {
+    if (x?.name === "NotAllowedError" || x?.name === "AbortError") throw new Error("Cancelled, or the fingerprint / face / PIN check did not pass.");
+    if (x?.name === "SecurityError") throw new Error("Passkeys do not work at this address. Open the server's https address.");
+    if (x?.status === 503) throw new Error("Passkeys are not set up on this server. Use the password.");
+    throw x instanceof Error ? x : new Error(String(x));
+  }
+  const r = cred.response;
+  let j;
+  try {
+    j = await pkPost(`/api/passkey/login/finish?sid=${encodeURIComponent(begun.sid)}&only=_superusers`, {
+      id: cred.id, rawId: b64enc(cred.rawId), type: cred.type,
+      response: { clientDataJSON: b64enc(r.clientDataJSON), authenticatorData: b64enc(r.authenticatorData), signature: b64enc(r.signature), userHandle: b64enc(r.userHandle) },
+    });
+  } catch (x) {
+    throw new Error(x.status === 403 ? "This passkey is not an admin's." : "This passkey could not sign in. Use the password.");
+  }
+  // The passkey names its own account. A typed username must be that account, or nothing is kept.
+  const got = (j.record && j.record.email) || "";
+  if (email && got.toLowerCase() !== email.trim().toLowerCase()) throw new Error(`That passkey belongs to ${got || "another account"}, not ${email.trim()}.`);
+  localStorage.setItem(PB_KEY, JSON.stringify({ token: j.token, record: j.record }));
+  localStorage.setItem("orbit_last_admin", got);
 }
 async function api(path, opts = {}) {
   const r = await fetch("/api/orbit" + path, {
@@ -100,7 +147,7 @@ async function api(path, opts = {}) {
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   });
   const j = await r.json().catch(() => ({}));
-  if (r.status === 401 || r.status === 403) throw Object.assign(new Error("Your admin sign-in expired. Sign in again at /_/."), { auth: true });
+  if (r.status === 401 || r.status === 403) { signedOut(); throw Object.assign(new Error("Your admin sign-in expired. Sign in again."), { auth: true }); }
   if (!r.ok) throw new Error(j.message || r.statusText);
   return j;
 }
@@ -1147,7 +1194,40 @@ const TABS = [
 ];
 const OLD = { devices: "users", check: "acl" }; // tabs that were renamed: old links still land
 const pick = () => { const h = OLD[location.hash.slice(1)] || location.hash.slice(1); return TABS.some(([k]) => k === h) ? h : "overview"; };
+function SignIn({ onDone }) {
+  const [email, setEmail] = useState(() => localStorage.getItem("orbit_last_admin") || (session()?.record?.email) || "");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const was = !!session();
+  async function go(ev) {
+    ev.preventDefault();
+    setBusy(true); setErr("");
+    try { await passkeySignIn(email); onDone(); } catch (x) { setErr(x.message); }
+    setBusy(false);
+  }
+  return html`<main class="grid min-h-dvh place-items-center px-4">
+    <form onSubmit=${go} class="w-full max-w-sm rounded-lg border border-line bg-panel p-8">
+      <div class="flex items-center gap-3"><span aria-hidden="true" class="h-2.5 w-2.5 rounded-full bg-accent"></span>
+        <h1 class="text-xl font-semibold text-ink">Orbit MQTT</h1></div>
+      <p class="mt-1 font-mono text-[13px] text-ink-3">${location.host}</p>
+      <p class="mt-4 text-sm text-ink-2">${was ? "Your sign-in expired. Sign in again." : "Sign in as an admin."}</p>
+      <label for="si-email" class="mt-5 block text-sm font-medium text-ink-2">Username (email)</label>
+      <input id="si-email" type="email" autocomplete="username webauthn" value=${email} onInput=${(e) => setEmail(e.target.value)}
+        placeholder="admin@example.com" class="mt-1.5 w-full rounded-md border border-line bg-paper px-3 py-2 text-sm text-ink placeholder:text-ink-3 focus:border-accent focus:outline-none" />
+      <p class="mt-1.5 text-[13px] text-ink-3">Optional: the passkey knows its account. If you type one, only that account may sign in.</p>
+      <button type="submit" disabled=${busy} class="mt-5 flex w-full items-center justify-center gap-2 rounded-md bg-accent px-4 py-2.5 text-sm font-medium text-accent-ink hover:brightness-110 disabled:opacity-60">
+        <svg aria-hidden="true" viewBox="0 0 24 24" class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 11v3a8 8 0 0 1-1.5 4.6M8.5 8.8A4 4 0 0 1 16 11v1.5M16 16c0 1.4-.3 2.8-.8 4M5.5 7A8 8 0 0 1 20 11v1M4 11v1a12 12 0 0 1-.6 3.8M8 12v1.5a5 5 0 0 1-1.6 3.7"/></svg>
+        ${busy ? "Waiting for your fingerprint…" : "Sign in with fingerprint / passkey"}</button>
+      ${err && html`<p role="alert" class="mt-3 text-sm text-bad">${err}</p>`}
+      <p class="mt-6 border-t border-line pt-4 text-sm text-ink-3">Password instead? <a href="/_/" class="text-ink-2 underline hover:text-ink">Sign in at /_/</a>, then come back here.</p>
+    </form></main>`;
+}
+
 function App() {
+  const [authed, setAuthed] = useState(() => !!token());
+  useEffect(() => { const f = () => setAuthed(false); addEventListener("orbit-signed-out", f); return () => removeEventListener("orbit-signed-out", f); }, []);
+  // signed in on /_/ in another tab: pick it up when this tab is looked at again
+  useEffect(() => { const f = () => { if (!authed && token()) setAuthed(true); }; addEventListener("focus", f); addEventListener("storage", f); return () => { removeEventListener("focus", f); removeEventListener("storage", f); }; }, [authed]);
   const [tab, setTab] = useState(pick);
   const [ver, setVer] = useState("");
   useEffect(() => { fetch("/version").then((r) => r.json()).then((v) => setVer(v.version)).catch(() => {}); }, []);
@@ -1157,12 +1237,7 @@ function App() {
     const a = document.querySelector('nav a[aria-current="page"]'), nav = a && a.parentElement;
     if (nav && nav.scrollWidth > nav.clientWidth) nav.scrollLeft = a.offsetLeft - (nav.clientWidth - a.offsetWidth) / 2;
   }); }, [tab]);
-  if (!token()) return html`<main class="grid min-h-dvh place-items-center px-4">
-    <div class="w-full max-w-sm rounded-lg border border-line bg-panel p-8">
-      <h1 class="text-xl font-semibold text-ink">Orbit MQTT</h1>
-      <p class="mt-2 text-sm text-ink-2">Sign in to the admin first with your password or passkey, then come back to this page.</p>
-      <a href="/_/" class="mt-6 inline-block rounded-md bg-accent px-4 py-2 text-sm font-medium text-accent-ink hover:brightness-110">Sign in at /_/</a>
-    </div></main>`;
+  if (!authed) return html`<${SignIn} onDone=${() => setAuthed(true)} />`;
   const [, label, View] = TABS.find(([k]) => k === tab);
   return html`<div class="min-h-dvh lg:grid lg:grid-cols-[14rem_minmax(0,1fr)]">
     <aside class="flex flex-col border-b border-line bg-panel lg:sticky lg:top-0 lg:h-dvh lg:border-b-0 lg:border-r">
